@@ -156,7 +156,7 @@ impl Session<'_> {
                 // derivation compacts the model's context from there on. The turn
                 // rides the normal `inflight` slot so Esc, /clear, and quit reap
                 // it like any other turn.
-                self.start_compact_turn(/*auto=*/ false);
+                self.start_compact_turn();
             }
             Action::Clear => self.clear_conversation()?,
             Action::KillBackground(id) => self.kill_background(&id),
@@ -201,6 +201,12 @@ impl Session<'_> {
             } => self.select_model(&provider, &id, reasoning, vision, context, service_tiers),
             Action::SetThinking(mode) => self.set_thinking(mode),
             Action::SetSpeed(tier) => self.set_speed(tier),
+            Action::OpenEffortPicker | Action::CloseEffortPicker => {
+                // The pure open or close already happened — the slider's
+                // stops are derived from the thinking state App holds,
+                // nothing to fetch — and after_key schedules the frame. A
+                // confirmed level arrives as SetThinking (docs/effort.md).
+            }
             Action::OpenKeyOnboarding => self.open_key_onboarding(),
             Action::CloseKeyOnboarding => {
                 // Esc/Ctrl+C dismissed the flow. A device sign-in it was
@@ -380,15 +386,28 @@ impl Session<'_> {
     /// here. The result surfaces as a transient toast, not a scrollback bullet.
     /// See `docs/copy.md` / `docs/toast.md`.
     fn copy_to_clipboard(&mut self, text: &str) {
-        match clipboard::copy_to_clipboard(text) {
-            Ok(lease) => {
-                // Hold the native selection alive for the app's lifetime
-                // (Linux); None over OSC 52.
-                self.clipboard_lease = lease;
-                self.toast(COPY_OK_NOTICE, ToastKind::Info);
-            }
+        match self.copy_text(text) {
+            Ok(()) => self.toast(COPY_OK_NOTICE, ToastKind::Info),
             Err(reason) => self.toast(format!("Copy failed: {reason}"), ToastKind::Error),
         }
+    }
+
+    /// Put `text` on the user's clipboard by every route this session can
+    /// reach it by (`clipboard::copy_to_clipboard`, `docs/copy.md`). Every
+    /// page that copies something comes through here and says its own
+    /// confirmation.
+    ///
+    /// A copy the native clipboard took hands back what keeps its selection
+    /// alive (Linux), held for the app's lifetime. A copy only the terminal
+    /// took hands back nothing, and the last native selection stays held.
+    /// Dropping the last arboard handle offers its text to a clipboard
+    /// manager, and that could land over the text the terminal was just
+    /// given.
+    pub(crate) fn copy_text(&mut self, text: &str) -> Result<(), String> {
+        if let Some(lease) = clipboard::copy_to_clipboard(text)? {
+            self.clipboard_lease = Some(lease);
+        }
+        Ok(())
     }
 
     /// Esc mid-generation (codex-style): stop the backend but NEVER join it on
@@ -422,7 +441,7 @@ impl Session<'_> {
         // `Thought for 0s` however long the model had thought
         // (docs/thinking-stream.md).
         self.settle_reasoning();
-        // The open read/search group closes on what it held — the thought
+        // The open collapsed group closes on what it held — the thought
         // just settled included — above the interrupt's remains
         // (docs/tool-groups.md).
         let committing = self.commits_allowed();
@@ -636,6 +655,8 @@ impl Session<'_> {
             View::Conversation if self.app.discord_page.is_some() => {}
             // …nor does the `/export` page, its sibling (docs/export.md)…
             View::Conversation if self.app.export_picker.is_some() => {}
+            // …nor the `/effort` slider (docs/effort.md)…
+            View::Conversation if self.app.effort_picker.is_some() => {}
             // …nor the `/context` page (docs/context-usage.md).
             View::Conversation if self.app.context_usage.is_some() => {}
             // …nor the `/usage` page (docs/usage.md).

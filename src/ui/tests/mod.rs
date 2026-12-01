@@ -18,11 +18,13 @@ mod ask_view;
 mod assistant;
 mod background_view;
 mod classifier_view;
+mod compaction_row;
 mod config_review_view;
 mod context_usage_view;
 mod context_view;
 mod discord_view;
 mod donate_view;
+mod effort_view;
 mod export_view;
 mod file_cell;
 mod footer;
@@ -176,6 +178,16 @@ pub(super) fn batch(texts: &[&str]) -> QueuedTurn {
 // --- tool-output view: the full conversation transcript (Ctrl+O overlay) ---
 
 /// Drive an app through `user → "let me check" → Read(ok) → "all done"`.
+/// The batch render of a reply streamed as far as `prefix` — what scrollback
+/// and the strip together must show — with its last line rendered the way
+/// the strip renders a line still growing: a URL running to its end may yet
+/// grow, so it carries a target only if one was interned already
+/// (`docs/links.md` *A URL still forming*).
+pub(super) fn reply_so_far(prefix: &str, width: u16) -> Vec<Line<'static>> {
+    let growing = prefix.rsplit('\n').next().unwrap_or_default();
+    crate::links::rendering_growing_line(growing, || message_lines(Role::Assistant, prefix, width))
+}
+
 pub(super) fn transcript_fixture() -> App {
     let mut app = App::new();
     app.record_user_message("hello");
@@ -260,6 +272,17 @@ pub(super) fn buffer(width: u16, height: u16) -> Buffer {
 
 // --- conversation repaint (after a resize) ---
 
+/// An app whose calls keep a cell each — **Verbose output** on — so a
+/// running `bash` command shows its own live cell (its output tail, its clock
+/// row, its batch's `⎿ Waiting…` siblings) rather than the collapsed group's,
+/// which takes every foreground command otherwise (`docs/tool-groups.md`
+/// *Shell commands*).
+pub(super) fn verbose_app() -> App {
+    let mut app = App::new();
+    app.settings_mut().verbose = true;
+    app
+}
+
 pub(super) fn msg(role: Role, text: &str) -> HistoryItem {
     HistoryItem::Message(Message {
         role,
@@ -309,6 +332,8 @@ pub(super) fn bare_compaction(summary: &str) -> crate::app::Compaction {
         after: 0,
         auto: false,
         secs: 0,
+        kept: 0,
+        background: false,
     }
 }
 

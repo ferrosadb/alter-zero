@@ -176,31 +176,81 @@ pub const CUT_OFF_NOTE: &str = "[system] Your last response was cut off at the o
      limit. Continue directly from where it stopped — no apology, no recap. Keep your \
      reasoning short, and break the remaining work into smaller steps.";
 
+/// The transcript heading over the continuation a round gets when the
+/// output cap stopped it while the model was writing a call its wire then
+/// dropped — [`CUT_OFF_LABEL`]'s sibling (`docs/unfinished-replies.md`).
+const CUT_CALL_LABEL: &str = "Tool call cut off";
+
+/// The red line the cell of a call the output cap cut off shows: its
+/// arguments never arrived whole, so it never ran
+/// (`docs/unfinished-replies.md`).
+const CUT_CALL_DISPLAY: &str = "Cut off at the output token limit · never ran";
+
+/// The advice both cut-call texts close on: a call too long for the output
+/// cap goes in parts — writing a whole file in one call is the usual cause.
+const CUT_CALL_ADVICE: &str = "Make it again with less in it: write a long file in parts — \
+     `write` its first part, then add the rest with `edit` calls.";
+
+/// What the model reads for its call to `tool` that the output cap cut off
+/// before the arguments were whole — the call's result, in place of running
+/// it. Running it failed on `EOF while parsing a string`, which said neither
+/// that the reply was cut off nor that nothing was written
+/// (`docs/unfinished-replies.md`).
+fn cut_call_result(tool: &str) -> String {
+    format!(
+        "This `{tool}` call was cut off at the output token limit before its arguments were \
+         complete, so it never ran and nothing was changed. {CUT_CALL_ADVICE}"
+    )
+}
+
+/// What the model reads after a round the output cap stopped while it was
+/// writing a call to `tool` (empty when no frame named it) that the wire
+/// dropped — in place of [`CUT_OFF_NOTE`], whose "continue directly from
+/// where it stopped" read, to a model halfway through a file, as "paste the
+/// rest". Tagged like it.
+fn cut_call_note(tool: &str) -> String {
+    let call = if tool.is_empty() {
+        "a tool call".to_string()
+    } else {
+        format!("a `{tool}` call")
+    };
+    format!(
+        "[system] Your last response was cut off at the output token limit while you were \
+         writing {call}, so it never ran and nothing was changed. {CUT_CALL_ADVICE} Keep your \
+         reasoning short."
+    )
+}
+
 /// Why a round ended without finishing (`docs/unfinished-replies.md`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Unfinished {
     /// No reply and no tool call.
     Empty,
     /// Stopped at the provider's output-token cap.
     CutOff,
+    /// Stopped at the output cap while the model was writing a call to the
+    /// named tool, which its wire then dropped
+    /// ([`StreamOutcome::unfinished_call`](super::openai::StreamOutcome::unfinished_call)).
+    CutCall(String),
 }
 
 impl Unfinished {
     /// The transcript heading and the prompt the model reads next.
-    const fn continuation(self) -> (&'static str, &'static str) {
+    fn continuation(&self) -> (&'static str, String) {
         match self {
-            Self::Empty => (EMPTY_REPLY_LABEL, EMPTY_REPLY_NOTE),
-            Self::CutOff => (CUT_OFF_LABEL, CUT_OFF_NOTE),
+            Self::Empty => (EMPTY_REPLY_LABEL, EMPTY_REPLY_NOTE.to_string()),
+            Self::CutOff => (CUT_OFF_LABEL, CUT_OFF_NOTE.to_string()),
+            Self::CutCall(tool) => (CUT_CALL_LABEL, cut_call_note(tool)),
         }
     }
 
     /// `StopFailure`'s error type once the continuations run out: Claude
     /// Code's `max_output_tokens` for a reply that kept hitting the cap, its
     /// catch-all for one that never came (`docs/hooks.md`).
-    const fn stop_failure_kind(self) -> &'static str {
+    const fn stop_failure_kind(&self) -> &'static str {
         match self {
             Self::Empty => "unknown",
-            Self::CutOff => "max_output_tokens",
+            Self::CutOff | Self::CutCall(_) => "max_output_tokens",
         }
     }
 }
@@ -209,13 +259,13 @@ impl Unfinished {
 /// every continuation was spent. The user meets it as a bare red notice, so
 /// it says what happened, that the loop already asked again, and what to do
 /// next — the [`limit_error`] rule.
-fn unfinished_error(kind: Unfinished) -> String {
+fn unfinished_error(kind: &Unfinished) -> String {
     match kind {
         Unfinished::Empty => format!(
             "The model stopped without replying, even after being asked to continue \
              {MAX_CONTINUATIONS} times. Send a message to try again, or switch models with /model."
         ),
-        Unfinished::CutOff => format!(
+        Unfinished::CutOff | Unfinished::CutCall(_) => format!(
             "The model's reply kept getting cut off at its output token limit, even after \
              {MAX_CONTINUATIONS} continuations. Ask for the work in smaller steps, or lower the \
              thinking effort with Ctrl+T."
@@ -235,7 +285,7 @@ fn unfinished_error(kind: Unfinished) -> String {
 /// again that its turn is over. Past [`MAX_CONTINUATIONS`] in a row the turn
 /// ends the way a failure does, through `StopFailure`, on a notice saying so.
 fn continue_unfinished(
-    kind: Unfinished,
+    kind: &Unfinished,
     said: &str,
     unfinished_rounds: &mut usize,
     messages: &mut Vec<ChatMessage>,
@@ -248,6 +298,33 @@ fn continue_unfinished(
     if cancel.is_cancelled() {
         return false;
     }
+    if !spend_continuation(kind, unfinished_rounds, tx, cancel, hooks) {
+        return false;
+    }
+    if !said.trim().is_empty() {
+        messages.push(ChatMessage::new("assistant", said));
+    }
+    let (label, note) = kind.continuation();
+    // The app speaking, not a hook: no report, so the note stays cell-less.
+    let _ = tx.send(StreamEvent::HookNote {
+        label: label.to_string(),
+        text: note.clone(),
+        report: None,
+    });
+    messages.push(ChatMessage::user(note));
+    true
+}
+
+/// Count one more unfinished round and report whether the turn goes on: past
+/// [`MAX_CONTINUATIONS`] in a row it ends the way a failure does, through
+/// `StopFailure`, on a notice saying so (`docs/unfinished-replies.md`).
+fn spend_continuation(
+    kind: &Unfinished,
+    unfinished_rounds: &mut usize,
+    tx: &UnboundedSender<StreamEvent>,
+    cancel: &CancelToken,
+    hooks: &dyn HookSink,
+) -> bool {
     if *unfinished_rounds >= MAX_CONTINUATIONS {
         let message = unfinished_error(kind);
         send_hook_report(
@@ -258,18 +335,18 @@ fn continue_unfinished(
         return false;
     }
     *unfinished_rounds += 1;
-    if !said.trim().is_empty() {
-        messages.push(ChatMessage::new("assistant", said));
-    }
-    let (label, note) = kind.continuation();
-    // The app speaking, not a hook: no report, so the note stays cell-less.
-    let _ = tx.send(StreamEvent::HookNote {
-        label: label.to_string(),
-        text: note.to_string(),
-        report: None,
-    });
-    messages.push(ChatMessage::user(note));
     true
+}
+
+/// Whether a call's arguments arrived whole: a JSON object — read without
+/// building it, since a `write`'s can be a whole file — or nothing at all, a
+/// call that takes no parameters. A round the output cap stopped leaves its
+/// last call half an object (`docs/unfinished-replies.md`).
+fn arguments_whole(arguments: &str) -> bool {
+    let trimmed = arguments.trim();
+    trimmed.is_empty()
+        || (trimmed.starts_with('{')
+            && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok())
 }
 
 /// Send the cell of a hook event that put nothing into the conversation —
@@ -302,13 +379,22 @@ pub enum RoundOutcome {
     /// The provider stopped the reply at its output-token cap before the
     /// model finished it (`docs/unfinished-replies.md`). `text` is what had
     /// streamed by then — often nothing, when a long thought spent the whole
-    /// budget.
-    CutOff { text: String },
+    /// budget. `call` names the tool of a call the model was still writing,
+    /// which the wire dropped ([`StreamOutcome::unfinished_call`]): the
+    /// continuation then says that call never ran, rather than asking for
+    /// the rest of the reply.
+    ///
+    /// [`StreamOutcome::unfinished_call`]: super::openai::StreamOutcome::unfinished_call
+    CutOff { text: String, call: Option<String> },
     /// The assistant requested tool calls. `assistant` is the message to append
     /// verbatim (carrying its `tool_calls`); `calls` are the parsed requests.
+    /// `cut_off`: the provider stopped the reply at its output cap, so a call
+    /// whose arguments are not a whole JSON object was cut off part-way — it
+    /// is answered as such and never run (`docs/unfinished-replies.md`).
     ToolCalls {
         assistant: ChatMessage,
         calls: Vec<ToolCallRequest>,
+        cut_off: bool,
     },
     /// The request was cancelled (Esc/quit) — stop silently, the UI owns the notice.
     Cancelled,
@@ -318,6 +404,11 @@ pub enum RoundOutcome {
     /// `--max-turns` budget ([`RoundBudget`]). The turn ends on this
     /// message, the way the tool-call ceiling ends one.
     Limit(String),
+    /// The request was never sent: at its ceiling the turn swapped a summary
+    /// in (`docs/background-compaction.md`), and this is the list to go on
+    /// with — the conversation re-derived from history, the summary bridged
+    /// in. The loop replaces its list with it and asks again.
+    Compacted(Vec<ChatMessage>),
 }
 
 /// One thing waiting to be folded into the next round's context, taken at
@@ -458,7 +549,7 @@ pub fn run_agent(
             // while nothing was (docs/unfinished-replies.md).
             RoundOutcome::Complete { text } if text.trim().is_empty() => {
                 if !continue_unfinished(
-                    Unfinished::Empty,
+                    &Unfinished::Empty,
                     &text,
                     &mut unfinished_rounds,
                     messages,
@@ -470,10 +561,13 @@ pub fn run_agent(
                 }
             }
             // Half an answer, or none: the provider stopped the reply at its
-            // output cap, often after a thought that spent the whole budget.
-            RoundOutcome::CutOff { text } => {
+            // output cap, often after a thought that spent the whole budget —
+            // or while the model was writing a call the wire dropped, which
+            // never ran (docs/unfinished-replies.md).
+            RoundOutcome::CutOff { text, call } => {
+                let kind = call.map_or(Unfinished::CutOff, Unfinished::CutCall);
                 if !continue_unfinished(
-                    Unfinished::CutOff,
+                    &kind,
                     &text,
                     &mut unfinished_rounds,
                     messages,
@@ -537,6 +631,12 @@ pub fn run_agent(
                 return;
             }
             RoundOutcome::Cancelled => return,
+            // The context was compacted at this round's top: the same round
+            // runs again, on the list the boundary re-derived — the next ask
+            // goes out compacted (docs/background-compaction.md).
+            RoundOutcome::Compacted(compacted) => {
+                *messages = compacted;
+            }
             // A request the run's budget refused: the turn ends on the
             // limit's own message, the tool-call ceiling's shape — and its
             // `StopFailure` kind, the reference's catch-all for a local limit.
@@ -559,8 +659,29 @@ pub fn run_agent(
                 let _ = tx.send(StreamEvent::Error(details));
                 return;
             }
-            RoundOutcome::ToolCalls { assistant, calls } => {
-                unfinished_rounds = 0;
+            RoundOutcome::ToolCalls {
+                assistant,
+                calls,
+                cut_off,
+            } => {
+                // A round the output cap stopped leaves its last call half a
+                // JSON object, on a wire that keeps a cut call: it is answered
+                // as cut off rather than run (docs/unfinished-replies.md). A
+                // round of nothing else made no progress, so it counts as
+                // unfinished below, like a reply cut off mid-sentence.
+                let cut: Vec<String> = if cut_off {
+                    calls
+                        .iter()
+                        .filter(|call| !arguments_whole(&call.arguments))
+                        .map(|call| call.id.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let all_cut = !cut.is_empty() && cut.len() == calls.len();
+                if !all_cut {
+                    unfinished_rounds = 0;
+                }
                 // The cap bounds TOOL CALLS, not the final answer: once the
                 // budget is spent the model still gets one more request, and a
                 // plain-text reply there completes the turn — only a further
@@ -757,6 +878,26 @@ pub fn run_agent(
                         results.push((call.id.clone(), output));
                         continue;
                     }
+                    // Cut off at the output cap before its arguments were
+                    // whole: nothing to run, so nothing to put to a hook or
+                    // the user. Resolved the way a refusal is — the Start and
+                    // the red cell, with the model-facing text kept beside it
+                    // so later turns replay what this round sent
+                    // (docs/unfinished-replies.md).
+                    if cut.contains(&call.id) {
+                        let result = cut_call_result(&call.name);
+                        let _ = tx.send(tool_start_event(call, session_command));
+                        let _ = tx.send(StreamEvent::ToolRejected {
+                            display: CUT_CALL_DISPLAY.to_string(),
+                            result: result.clone(),
+                            truncated: false,
+                            run: crate::stream::ToolRun::refused(
+                                crate::stream::ToolErrorKind::CutOff,
+                            ),
+                        });
+                        results.push((call.id.clone(), result));
+                        continue;
+                    }
                     // `PreToolUse` (docs/hooks.md), ahead of the gate for the
                     // same reason the gate is ahead of the ToolStart: nothing
                     // has run and nothing shows as running while the user's
@@ -874,6 +1015,12 @@ pub fn run_agent(
                     let started = std::time::Instant::now();
                     let mut outcome = execute(call, &mut on_output);
                     let ran = outcome.run(started.elapsed());
+                    // What the executor knows of how the call ran — an image
+                    // the older model made (docs/imagegen.md) — goes on the
+                    // cell's provenance row, after the approval's.
+                    if let Some(note) = outcome.note.take() {
+                        let _ = tx.send(StreamEvent::ToolNote(note));
+                    }
                     // `PostToolUse` (docs/hooks.md): the call ran, so there is
                     // nothing left to refuse — only things to say. Whatever a
                     // hook adds goes onto the **model-facing** text via the
@@ -1015,7 +1162,7 @@ pub fn run_agent(
                         || crate::app::INTERRUPT_TOOL_OUTPUT.to_string(),
                         |(_, out)| out.clone(),
                     );
-                    messages.push(ChatMessage::tool_result(&call.id, &output));
+                    messages.push(ChatMessage::tool_result(&call.id, output));
                 }
                 messages.append(&mut attachments);
                 // A cancel that landed during a tool run reaps us here rather
@@ -1030,6 +1177,22 @@ pub fn run_agent(
                     let message = limit_error(max_tool_calls);
                     send_hook_report(tx, hooks.stop_failure("unknown", &message, cancel));
                     let _ = tx.send(StreamEvent::Error(message));
+                    return;
+                }
+                // Every call cut off: the round made no progress, and the
+                // results already told the model why — so it spends a
+                // continuation without asking again, and a model that keeps
+                // writing calls too long for the cap ends the turn on the
+                // error saying so instead of looping (docs/unfinished-replies.md).
+                if all_cut
+                    && !spend_continuation(
+                        &Unfinished::CutOff,
+                        &mut unfinished_rounds,
+                        tx,
+                        cancel,
+                        hooks,
+                    )
+                {
                     return;
                 }
             }
@@ -1175,6 +1338,50 @@ mod tests {
         crate::skills::SkillRegistry::new(skills)
     }
 
+    // ===== a round that compacted (docs/background-compaction.md) =====
+
+    #[test]
+    fn a_compacted_round_replaces_the_list_and_asks_again() {
+        // At its ceiling the turn swaps a summary in before its request goes
+        // out: the round reports the list to continue with, and the loop
+        // asks again with it, the same turn going on.
+        let (tx, mut rx) = unbounded_channel();
+        let mut messages = vec![
+            ChatMessage::user("port the module"),
+            ChatMessage::new("assistant", "reading every file"),
+        ];
+        let compacted = vec![ChatMessage::user("port the module\n\nthe summary")];
+        let mut seen: Vec<Vec<ChatMessage>> = Vec::new();
+        run_agent(
+            &tx,
+            &CancelToken::new(),
+            MAX_TOOL_ITERATIONS,
+            &[],
+            &mut messages,
+            |msgs| {
+                seen.push(msgs.to_vec());
+                if seen.len() == 1 {
+                    RoundOutcome::Compacted(compacted.clone())
+                } else {
+                    answered()
+                }
+            },
+            |_, _| ToolOutcome::ok(""),
+            Vec::new,
+            |_| Vec::new(),
+            |_, _| Approval::Allow,
+            &NoHooks,
+            &no_sessions,
+        );
+        assert_eq!(seen.len(), 2, "the round is asked again: {seen:?}");
+        assert_eq!(seen[1], compacted, "on the compacted list");
+        assert_eq!(messages, compacted, "which the turn keeps");
+        assert!(
+            matches!(drain(&mut rx).last(), Some(StreamEvent::StreamDone)),
+            "and the turn ends as usual"
+        );
+    }
+
     // ===== how a call ran (docs/rollout-records.md) =====
 
     /// One round of `calls` against `execute` and `approve`, under a
@@ -1198,6 +1405,7 @@ mod tests {
                 Some(calls) => RoundOutcome::ToolCalls {
                     assistant: assistant_with(&calls),
                     calls,
+                    cut_off: false,
                 },
                 None => answered(),
             },
@@ -1474,6 +1682,7 @@ mod tests {
                 Some(calls) => RoundOutcome::ToolCalls {
                     assistant: assistant_with(&calls),
                     calls,
+                    cut_off: false,
                 },
                 None => answered(),
             },
@@ -1689,7 +1898,140 @@ mod tests {
     fn cut_off(text: &str) -> RoundOutcome {
         RoundOutcome::CutOff {
             text: text.to_string(),
+            call: None,
         }
+    }
+
+    /// A round the output cap stopped while it requested `calls` — the last
+    /// of them, on a wire that keeps a cut call, half a JSON object.
+    fn cut_round(calls: Vec<ToolCallRequest>) -> RoundOutcome {
+        RoundOutcome::ToolCalls {
+            assistant: assistant_with(&calls),
+            calls,
+            cut_off: true,
+        }
+    }
+
+    /// Every `ToolRejected` a turn sent: its cell line, the text the model
+    /// read, and the rollout's error kind.
+    fn rejections(
+        events: &[StreamEvent],
+    ) -> Vec<(String, String, Option<crate::stream::ToolErrorKind>)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolRejected {
+                    display,
+                    result,
+                    run,
+                    ..
+                } => Some((display.clone(), result.clone(), run.error_kind)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_call_the_output_cap_cut_off_is_answered_and_never_run() {
+        // Chat Completions and Anthropic keep a call the cap cut off, its
+        // arguments half a JSON object. It used to run and fail on `EOF while
+        // parsing a string`, which said neither that the reply was cut off nor
+        // that nothing was written (docs/unfinished-replies.md).
+        let truncated = r#"{"file_path":"/tmp/a.py","content":"print("#;
+        let (events, messages, ran) = scripted_turn(
+            vec![
+                cut_round(vec![call("c1", "write", truncated)]),
+                reply("Done."),
+            ],
+            &NoHooks,
+        );
+        assert_eq!(ran, 2, "the turn goes on");
+        assert_eq!(
+            rejections(&events),
+            vec![(
+                CUT_CALL_DISPLAY.to_string(),
+                cut_call_result("write"),
+                Some(crate::stream::ToolErrorKind::CutOff)
+            )]
+        );
+        assert!(
+            !messages.iter().any(|m| text_of(m).starts_with("ran ")),
+            "the cut call never reached the executor: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.role == "tool" && text_of(m) == cut_call_result("write")),
+            "the model reads it as the call's result: {messages:?}"
+        );
+        assert!(matches!(events.last(), Some(StreamEvent::StreamDone)));
+    }
+
+    #[test]
+    fn a_whole_call_in_a_round_the_cap_cut_off_still_runs() {
+        let calls = vec![
+            call("c1", "read", r#"{"file_path":"a.rs"}"#),
+            call("c2", "write", r#"{"file_path":"b.rs","content":"fn"#),
+        ];
+        let (events, messages, _) = scripted_turn(vec![cut_round(calls), reply("Done.")], &NoHooks);
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.role == "tool" && text_of(m) == r#"ran {"file_path":"a.rs"}"#),
+            "{messages:?}"
+        );
+        assert_eq!(rejections(&events).len(), 1, "only the cut call");
+    }
+
+    #[test]
+    fn rounds_of_nothing_but_cut_calls_give_up_as_max_output_tokens() {
+        // A model that keeps writing a call too long for the cap makes no
+        // progress, so its rounds count as unfinished, like a reply cut off
+        // mid-sentence — three in a row end the turn on the error saying so,
+        // where they used to loop for as long as the model kept trying.
+        let hooks = FakeHooks::default();
+        let truncated = r#"{"file_path":"a.py","content":"x"#;
+        let script = (0..=MAX_CONTINUATIONS)
+            .map(|n| cut_round(vec![call(&format!("c{n}"), "write", truncated)]))
+            .collect();
+        let (events, _, ran) = scripted_turn(script, &hooks);
+        assert_eq!(ran, MAX_CONTINUATIONS + 1);
+        let message = unfinished_error(&Unfinished::CutOff);
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Error(m)) if *m == message),
+            "{events:?}"
+        );
+        assert_eq!(
+            hooks.stop_failures(),
+            vec![("max_output_tokens".to_string(), message)]
+        );
+    }
+
+    #[test]
+    fn a_reply_cut_off_while_writing_a_call_says_the_call_never_ran() {
+        // The Responses API drops a call the cap cut off, so the round is a
+        // cut-off reply — and "continue directly from where it stopped" read,
+        // to a model halfway through a file, as "paste the rest" in the reply
+        // (docs/unfinished-replies.md).
+        let (events, messages, _) = scripted_turn(
+            vec![
+                RoundOutcome::CutOff {
+                    text: String::new(),
+                    call: Some("write".to_string()),
+                },
+                reply("Done."),
+            ],
+            &NoHooks,
+        );
+        let note = cut_call_note("write");
+        assert_eq!(notes(&events), vec![(CUT_CALL_LABEL, note.as_str())]);
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.role == "user" && text_of(m) == note),
+            "{messages:?}"
+        );
+        assert!(note.contains("`write`"), "{note}");
     }
 
     fn mcp_round() -> RoundOutcome {
@@ -1697,6 +2039,7 @@ mod tests {
         RoundOutcome::ToolCalls {
             assistant: assistant_with(&calls),
             calls,
+            cut_off: false,
         }
     }
 
@@ -1793,7 +2136,7 @@ mod tests {
         let (events, _, ran) = scripted_turn(script, &hooks);
         assert_eq!(ran, MAX_CONTINUATIONS + 1, "every continuation was spent");
         assert_eq!(notes(&events).len(), MAX_CONTINUATIONS);
-        let message = unfinished_error(Unfinished::Empty);
+        let message = unfinished_error(&Unfinished::Empty);
         assert!(
             matches!(events.last(), Some(StreamEvent::Error(m)) if *m == message),
             "the turn ends on a notice saying why: {events:?}"
@@ -1816,7 +2159,7 @@ mod tests {
         let script = (0..=MAX_CONTINUATIONS).map(|_| cut_off("")).collect();
         let (events, _, ran) = scripted_turn(script, &hooks);
         assert_eq!(ran, MAX_CONTINUATIONS + 1);
-        let message = unfinished_error(Unfinished::CutOff);
+        let message = unfinished_error(&Unfinished::CutOff);
         assert!(matches!(events.last(), Some(StreamEvent::Error(m)) if *m == message));
         // Claude Code's StopFailure type for exactly this.
         assert_eq!(
@@ -1884,6 +2227,11 @@ mod tests {
             assert!(note.starts_with("[system] "), "{note}");
             assert!(!note.contains('\n'), "one line: {note}");
         }
+        for tool in ["write", ""] {
+            let note = cut_call_note(tool);
+            assert!(note.starts_with("[system] "), "{note}");
+            assert!(!note.contains('\n'), "one line: {note}");
+        }
     }
 
     #[test]
@@ -1891,14 +2239,14 @@ mod tests {
         // The user meets these as a bare red notice, so each carries the
         // whole story: what happened, that the loop already tried, and what
         // the user can do next.
-        let empty = unfinished_error(Unfinished::Empty);
+        let empty = unfinished_error(&Unfinished::Empty);
         assert!(empty.contains("without replying"), "{empty}");
         assert!(
             empty.contains(&MAX_CONTINUATIONS.to_string()),
             "says it already tried: {empty}"
         );
         assert!(empty.contains("/model"), "names a way out: {empty}");
-        let cut = unfinished_error(Unfinished::CutOff);
+        let cut = unfinished_error(&Unfinished::CutOff);
         assert!(cut.contains("output token limit"), "{cut}");
         assert!(cut.contains(&MAX_CONTINUATIONS.to_string()), "{cut}");
         assert!(cut.contains("Ctrl+T"), "names a way out: {cut}");
@@ -2064,6 +2412,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -2080,7 +2429,7 @@ mod tests {
             .iter()
             .rev()
             .find_map(|m| match (&m.role[..], &m.content) {
-                ("tool", crate::llm::MessageContent::Text(text)) => Some(text.clone()),
+                ("tool", crate::llm::MessageContent::Text(text)) => Some(text.to_string()),
                 _ => None,
             })
             .unwrap_or_default();
@@ -2113,6 +2462,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -2129,7 +2479,7 @@ mod tests {
             .iter()
             .rev()
             .find_map(|m| match (&m.role[..], &m.content) {
-                ("tool", crate::llm::MessageContent::Text(text)) => Some(text.clone()),
+                ("tool", crate::llm::MessageContent::Text(text)) => Some(text.to_string()),
                 _ => None,
             })
             .unwrap_or_default();
@@ -2173,6 +2523,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -2299,7 +2650,7 @@ mod tests {
                 (
                     m.role.clone(),
                     match &m.content {
-                        crate::llm::MessageContent::Text(t) => t.clone(),
+                        crate::llm::MessageContent::Text(t) => t.to_string(),
                         _ => String::new(),
                     },
                 )
@@ -2704,6 +3055,7 @@ mod tests {
             |_msgs| RoundOutcome::ToolCalls {
                 assistant: assistant_with(&calls),
                 calls: calls.clone(),
+                cut_off: false,
             },
             |_c, _sink| ToolOutcome::ok("ran"),
             Vec::new,
@@ -3103,6 +3455,7 @@ mod tests {
                         RoundOutcome::ToolCalls {
                             assistant: assistant_with(&calls),
                             calls: calls.clone(),
+                            cut_off: false,
                         }
                     } else {
                         answered()
@@ -3176,6 +3529,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -3278,6 +3632,7 @@ mod tests {
                         RoundOutcome::ToolCalls {
                             assistant: assistant_with(&calls),
                             calls: calls.clone(),
+                            cut_off: false,
                         }
                     } else {
                         answered()
@@ -3295,6 +3650,7 @@ mod tests {
                         context: None,
                         exit_code: None,
                         error_kind: None,
+                        note: None,
                     };
                     outcome.with_context(r#"{"answers":{"Q":"A"}}"#)
                 },
@@ -3324,7 +3680,7 @@ mod tests {
                 .expect("the call was answered");
             assert_eq!(
                 result.content,
-                crate::llm::MessageContent::Text(r#"{"answers":{"Q":"A"}}"#.to_string())
+                crate::llm::MessageContent::Text(r#"{"answers":{"Q":"A"}}"#.into())
             );
         }
     }
@@ -3351,6 +3707,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -3426,6 +3783,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -3499,6 +3857,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -3587,6 +3946,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -3688,6 +4048,7 @@ mod tests {
             |_msgs| RoundOutcome::ToolCalls {
                 assistant: assistant_with(&calls),
                 calls: calls.clone(),
+                cut_off: false,
             },
             |c, _sink| {
                 *ran.borrow_mut() += 1;
@@ -3739,6 +4100,7 @@ mod tests {
             |_msgs| RoundOutcome::ToolCalls {
                 assistant: assistant_with(&calls),
                 calls: calls.clone(),
+                cut_off: false,
             },
             |_c, _sink| {
                 cancel.cancel();
@@ -3775,6 +4137,7 @@ mod tests {
             |_msgs| RoundOutcome::ToolCalls {
                 assistant: assistant_with(&calls),
                 calls: calls.clone(),
+                cut_off: false,
             },
             |_c, _sink| ToolOutcome::ok("again"),
             Vec::new,
@@ -3864,6 +4227,7 @@ mod tests {
             |_msgs| RoundOutcome::ToolCalls {
                 assistant: assistant_with(&calls),
                 calls: calls.clone(),
+                cut_off: false,
             },
             |_c, _sink| ToolOutcome::ok("again"),
             Vec::new,
@@ -3926,6 +4290,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -3977,6 +4342,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -4003,7 +4369,7 @@ mod tests {
     /// The plain text of a message, for order assertions.
     fn text_of(msg: &ChatMessage) -> String {
         match &msg.content {
-            crate::llm::MessageContent::Text(t) => t.clone(),
+            crate::llm::MessageContent::Text(t) => t.to_string(),
             crate::llm::MessageContent::Parts(_) => panic!("no multimodal messages here"),
         }
     }
@@ -4037,6 +4403,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     *seen_round2.borrow_mut() =
@@ -4106,6 +4473,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -4216,6 +4584,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     *seen_round2.borrow_mut() =
@@ -4372,6 +4741,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     *seen_round2.borrow_mut() = msgs.to_vec();
@@ -4453,6 +4823,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     *seen_round2.borrow_mut() = msgs.to_vec();
@@ -4526,6 +4897,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     *seen_round2.borrow_mut() = msgs.to_vec();
@@ -4577,6 +4949,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -4632,6 +5005,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -4714,6 +5088,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -4748,6 +5123,76 @@ mod tests {
     }
 
     #[test]
+    fn an_outcome_that_says_how_its_call_ran_leaves_its_note_on_the_cell() {
+        // An executor can know something about how the call ran that its
+        // cell should say — an image made by the older model
+        // (docs/imagegen.md). It rides the same ToolNote channel as an
+        // approval's, after it, before the call resolves.
+        let (tx, mut rx) = unbounded_channel();
+        let cancel = CancelToken::new();
+        let rounds = RefCell::new(0);
+        let calls = vec![call("c1", "imagegen", r#"{"prompt":"a fox"}"#)];
+        run_agent(
+            &tx,
+            &cancel,
+            MAX_TOOL_ITERATIONS,
+            &[],
+            &mut vec![ChatMessage::user("draw a fox")],
+            |_msgs| {
+                let mut n = rounds.borrow_mut();
+                *n += 1;
+                if *n == 1 {
+                    RoundOutcome::ToolCalls {
+                        assistant: assistant_with(&calls),
+                        calls: calls.clone(),
+                        cut_off: false,
+                    }
+                } else {
+                    answered()
+                }
+            },
+            |_c, _sink| {
+                ToolOutcome::ok("Generated image (PNG, 2x2, 1 KB) saved to /g/1.png")
+                    .with_note("Made with gpt-image-2 (Images 2.6 not available)")
+            },
+            Vec::new,
+            |_calls| Vec::new(),
+            |_call, _force| Approval::AllowNoted {
+                note: "Allowed by auto mode classifier".to_string(),
+            },
+            &NoHooks,
+            &no_sessions,
+        );
+        let events = drain(&mut rx);
+        let notes: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolNote(n) => Some(n.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                "Allowed by auto mode classifier",
+                "Made with gpt-image-2 (Images 2.6 not available)"
+            ]
+        );
+        let note = events
+            .iter()
+            .position(|e| matches!(e, StreamEvent::ToolNote(n) if n.starts_with("Made with")))
+            .expect("the outcome's note");
+        let end = events
+            .iter()
+            .position(|e| matches!(e, StreamEvent::ToolEnd { ok: true, .. }))
+            .expect("the call resolves");
+        assert!(
+            note < end,
+            "the note lands before the call resolves: {events:?}"
+        );
+    }
+
+    #[test]
     fn a_noted_approval_emits_the_note_after_start_and_still_runs_the_call() {
         // The auto mode classifier's allow (docs/permissions.md): the call
         // runs exactly like a plain Allow, with one extra ToolNote event
@@ -4770,6 +5215,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -4825,6 +5271,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -4875,6 +5322,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -4936,7 +5384,7 @@ mod tests {
         assert_eq!(
             result.content,
             crate::llm::MessageContent::Text(
-                "Task #1 created successfully: Set up project structure".to_string()
+                "Task #1 created successfully: Set up project structure".into()
             )
         );
         assert!(events.iter().any(|e| matches!(e, StreamEvent::StreamDone)));
@@ -4973,6 +5421,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -5032,6 +5481,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -5102,6 +5552,7 @@ mod tests {
             |_msgs| RoundOutcome::ToolCalls {
                 assistant: assistant_with(&calls),
                 calls: calls.clone(),
+                cut_off: false,
             },
             |c, _sink| {
                 let mut store = crate::tasks::TaskStore::new();
@@ -5135,7 +5586,7 @@ mod tests {
             .expect("the refused call is still answered");
         assert_eq!(
             refused.content,
-            crate::llm::MessageContent::Text(TOOL_LIMIT_OUTPUT.to_string())
+            crate::llm::MessageContent::Text(TOOL_LIMIT_OUTPUT.into())
         );
     }
 
@@ -5162,6 +5613,7 @@ mod tests {
                     RoundOutcome::ToolCalls {
                         assistant: assistant_with(&calls),
                         calls: calls.clone(),
+                        cut_off: false,
                     }
                 } else {
                     answered()
@@ -5195,7 +5647,7 @@ mod tests {
                 (
                     m.tool_call_id.clone().unwrap(),
                     match &m.content {
-                        crate::llm::MessageContent::Text(t) => t.clone(),
+                        crate::llm::MessageContent::Text(t) => t.to_string(),
                         crate::llm::MessageContent::Parts(_) => String::new(),
                     },
                 )

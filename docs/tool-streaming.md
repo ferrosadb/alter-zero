@@ -27,6 +27,14 @@ The footer's clause is the **command's own clock beside the wait its call
 runs under** — `(9s · wait 2m)` — and it is on the live cell whatever
 the output's shape (*The clock row is always there*, below).
 
+These are the cells of the **Verbose output** view. By default a model's
+`bash` command folds into the collapsed group (`docs/tool-groups.md` *Shell
+commands*): while it runs, the group's cell shows the command on its `⎿` row
+with its clock and how much it has printed — `$ ping -c 10 google.com (9s ·
+14 lines)` — under the model's description of it, and once the run is over it
+is one `Ran 1 shell command` line. The tail streams either way: Ctrl+O
+follows it live (below), and the verbose cell is a `/settings` switch away.
+
 The two states are deliberately asymmetric — while **running** you want the
 **tail** (what just happened); once **finished** you want the **head** with an
 expand hint. The tail shows the last `TOOL_PEEK_ROWS` (4) display rows; the
@@ -82,7 +90,12 @@ sink; `run_agent` maps `ToolProgress::Screen` onto `ToolScreen` (and
 `ToolProgress::Title`, a companion call's refined header, onto
 `ToolTitle`). `run_bash` drains both pipes on reader threads (so a chatty
 command can't deadlock a full pipe); each reader sends raw byte chunks over an
-`mpsc` channel, and the main poll loop feeds them in arrival order to a
+`mpsc` channel a few chunks deep (`background::OUTPUT_QUEUE_CHUNKS`, at most a
+megabyte), so a command printing faster than the fold waits for room the way a
+terminal holds back a program it cannot draw fast enough, and the poll loop
+folds at most that many before it looks at Esc and the call's `wait` again
+(`docs/memory.md`, *A flood of output queued without bound*); the main poll
+loop feeds them in arrival order to a
 `PipeOutput`: a **fold** (`pty::fold`) that replays the stream the way a
 terminal shows it — `\r` and backspace overwrite, colour escapes vanish, tabs
 and trailing spaces stay — keeping each line once it ends, within the output

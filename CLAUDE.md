@@ -338,13 +338,13 @@ Session` block in its area module, reaching the private fields the way `app/`'s
 submodules reach `App`'s). The four big ones are **directories
 of per-area modules**, not single files — `src/app/` (`types`, `action`, `keys`,
 `composer`, `commands`, `file_picker`, `input_history`, `queue`, `tools`, `turn`,
-`compact`, `backtrack`, `views`, `resume`, `model_picker`, `login`, `settings`, `look`, `mascot`, `mascot_motion`, `spinner`, `theme`, `donate`, `sponsor`, `discord`, `export`, `context_usage`, `usage`, `secrets`, `hooks_menu`, `mcp_menu`, `plugins_menu`, `config_review`, `background`,
+`compact`, `backtrack`, `views`, `resume`, `model_picker`, `login`, `settings`, `look`, `mascot`, `mascot_motion`, `spinner`, `theme`, `donate`, `sponsor`, `discord`, `export`, `effort`, `context_usage`, `usage`, `secrets`, `hooks_menu`, `mcp_menu`, `plugins_menu`, `config_review`, `background`,
 `agent`, `status`, `tips`, `permission`, `tool_group`, with the `App` struct itself in `mod.rs` so every submodule and
 the test tree keeps its private-field access), `src/ui/` (`theme`, `wrap`,
 `layout`, `assistant`, `inline`, `table`, `message`, `conversation`, `tool`,
 `file_cell`, `inline_diff`, `tool_group`, `status`, `tips`, `offline`, `agent`, `menu`, `footer`, `header`, `hooks_view`, `live`, `transcript`,
 `context_view`, `resume_view`, `model_view`, `login_view`, `background_view`,
-`permission_view`, `settings_view`, `mascot_view`, `spinner_view`, `palette`, `theme_view`, `donate_view`, `sponsor_view`, `discord_view`, `export_view`, `context_usage_view`, `usage_view`, `secrets_view`, `mcp_view`, `plugins_view`, `config_review_view`, `view_flow`, `stream_render`, `frame_memo`), and **`src/stream/`** — the backend seam
+`permission_view`, `settings_view`, `mascot_view`, `spinner_view`, `palette`, `theme_view`, `donate_view`, `sponsor_view`, `discord_view`, `export_view`, `effort_view`, `context_usage_view`, `usage_view`, `secrets_view`, `mcp_view`, `plugins_view`, `config_review_view`, `view_flow`, `stream_render`, `frame_memo`), and **`src/stream/`** — the backend seam
 kept apart from the offline demo that used to crowd it: `event` (the whole
 `StreamEvent` wire format), `source` (the `ReplySource` trait), `cancel`
 (`CancelToken`), `stall` (`StallAi`), and the self-contained **`dummy/`**
@@ -853,7 +853,8 @@ conversation a `/clear`, `/resume`, rewind or compaction replaces; the
 its session view): tokens in and out and the cache-hit share as a meter
 (`>99%` and `<1%` short of all or none); a window bar in category
 colours with the free space and the hatched auto-compact reserve allotted
-on cumulative cell boundaries, so the hatch starts at 90% to the cell; a
+on cumulative cell boundaries, so the hatch starts at background
+compaction's ceiling (85% of a 200k window) to the cell; a
 legend whose highlighted row's parts sit beside it from 76 columns, the
 highlight following the largest category until the user moves it; **live**
 — `tui::context_usage` hands over the tool set and re-counts at the loop
@@ -1215,7 +1216,66 @@ its family, the plan off `paidTier` since `currentTier` reads free on a paid
 seat); `antigravity::auth_advice` words the verification link (Google's own
 host only), a spent quota and when it resets, a rate limit, no capacity and a
 model gone; `smoke.sh` Phase 148 plays the browser against a stub for the
-whole sign-in → onboarding → `/model` → turn → `/usage` path; the **user's own providers**
+whole sign-in → onboarding → `/model` → turn → `/usage` path; the **xAI Grok
+provider** — Grok on an xAI account's SuperGrok subscription, a **device-code
+sign-in** (`auth = "xai_grok"`, `src/llm/xai.rs`, `docs/xai.md`): the RFC
+8628 flow Grok's own CLI runs, on its public client id and the scopes the two
+reference clients (pi, hermes-agent) send — `{issuer}/oauth2/device/code`,
+then `{issuer}/oauth2/token` for the poll and the refresh, `auth.x.ai` unless
+`ALTER_ZERO_XAI_ISSUER` points elsewhere (Phase 174's stub), no OIDC
+discovery — whose answer's **prefilled** `verification_uri_complete` is the
+link the device page shows (`https`, or loopback `http`, else refused), the
+row under it saying *and confirm this one-time code* where a link already
+carries the code (`ui::login_view`), the first poll one interval in,
+`slow_down` taking the interval it names else RFC 8628's five seconds
+(`xai::slowed`, never faster, and every interval held under
+`xai::MAX_INTERVAL`, a minute), a 408/429/5xx naming no OAuth error polled
+again (`Poll::Retry` — the code is still good), and the confirmation naming
+the `id_token`'s email alone (`xai::account_name` — the access token names
+no account and xAI's provider issues no `preferred_username`). Refresh tokens are
+**single-use** — every mint rotates the pair and revokes the token presented
+— so the gate, the write-back and the rotation map are load-bearing; the
+write-back goes under the provider's own variable (`ModelConfig::api_key_env`,
+which a user's file may rename) rather than a pinned name; and since two
+sessions sharing a config home share the credential, a refresh takes
+`keystore::lock_credential`'s per-credential `flock` beside the store, reads
+the store again under it and presents a token found there this process has
+never seen (another session's rotation) rather than the one it last knew —
+one it knows is retired, or any while the token is exported in the shell,
+it does not, writing its rotation over a retired one — while every write of
+the store, any provider's, holds `{store}.lock` across its read and rename,
+so two sessions writing different variables never undo each other
+(`docs/xai.md` *Two sessions, one sign-in*, `smoke.sh` Phase 175). A
+refresh **clears** `forgotten` as it starts, so a sign-in's own `forget` of
+the token it then stores no longer throws away the first bearer minted from
+it (the other sign-ins' copies still do); a bearer's cached life is the
+shorter of `expires_in` and the JWT's `exp`, and a bearer the API rejects —
+xAI answers one it can't validate with a **403** carrying
+`[WKE=unauthenticated:bad-credentials]` — is dropped (`xai::advise` →
+`reject_access`) so the next request mints afresh. The API is the Responses
+wire on `api.x.ai/v1`, and `xai::serves` (the scheme, or any `x.ai` base)
+makes three differences in `responses.rs`: tool schemas lose the `pattern`/
+`format` keywords that break xAI's argument grammar — measured live, a
+`\p{…}` pattern is a 400 and a `uri`/`email` format a 500, a hang or garbage
+arguments, on both wires — while an `enum` is kept whatever its values, every
+model choosing a listed `text/plain` or `/usr/bin`
+(`xai::sanitize_schema`, walking subschemas so a property *named* `pattern`
+stays; `openai.rs` strips the request's copy the same way for a
+pasted-key `xai` block on Chat Completions), Off is `reasoning: {"effort": "none"}` (offered only where a
+model's ladder lists `none`), and no `include` is asked for, reasoning
+being replayed on no provider; the catalog is `/v1/language-models` (the
+chat models, their `input_modalities` and `capabilities.reasoning_effort`
+ladder — a sniff of its own in `models.rs`) with each window borrowed from
+`/v1/models`' `context_length`, falling back to `/v1/models` alone, and a
+sign-in's empty catalog an error naming the plan (`catalog_or_error`, the
+ChatGPT rule); the
+refusals (`xai::auth_advice` — no active subscription, credits spent, a
+bearer rejected, the plan's reach, and `refresh_advice`'s dead grant or
+tier-denied 403) are lifted out of xAI's `{code, error}` envelope; `/usage`
+says xAI publishes no figures and links grok.com, asking xAI for nothing;
+`smoke.sh` Phase 174 drives the sign-in past a 503 → listing → Ctrl+T → turn
+→ rejected bearer → missing subscription → `/usage` path against a stub; the
+**user's own providers**
 (`docs/user-providers.md`): `{config_home}/providers.toml` is **laid over**
 the embedded shipped table rather than replacing it —
 `ProvidersFile::with_user_layer`, a raw-TOML merge where a new id adds a
@@ -1263,6 +1323,49 @@ cycle** (a reasoning-capable model's effort — detected per model from the
 provider's `/v1/models`, shown beside the model name in the footer, cycled
 with a `Thinking: {mode}` toast, riding the request as the unified `reasoning`
 parameter, persisted beside the `/model` selection) in `docs/reasoning.md`;
+the **`/effort` slider** over that same state (`docs/effort.md`: a
+composer-replacing page with no text entry, the active model's thinking
+modes as one track — `●━━━●━━━◉───○`, everything up to the knob filled in a
+gradient from the accent to the reasoning purple that is keyed on the
+*track's* columns so a cell keeps its colour as the knob passes
+(`effort_track_color`), each level's wire label under its stop, the
+session's current one wearing the family's `✓`, a dim `default` under the
+default stop, and under it the knob's level spelled out over what it is
+for; **←/→** adjust and stop at the ends, ↓/↑ beside them, Home/End and
+digits jump, `d` returns to the default stop (the hint naming it only where
+the whole hint fits, `EFFORT_HINT_SHORT` otherwise), Enter/Space confirm
+through Ctrl+T's own `Action::SetThinking`
+arm, Esc cancels — the knob is a preview until confirmed, and
+`App::effort_picker` holds the **mode** it is on, never a position, the
+stops derived per draw from `App::thinking` (`App::effort_stops`), so a
+ladder the capability probe replaces under the open page leaves the knob on
+its level. A level's description is **the provider's own words where its
+record gives them** — only the ChatGPT backend's `supported_reasoning_levels`
+entries, `{effort, description}`, do — kept as
+`ReasoningSupport::descriptions` (`llm::reasoning::LevelDescriptions`: one
+plain bounded line per mode, in ladder order) and read by
+`ReasoningSupport::describe`, which falls back to the built-in
+`ThinkingMode::description`; the confirmation toast repeats the provider's
+line too (`App::thinking_notice`, Ctrl+T's and the page's). `descriptions`
+is an `Option` whose two empty answers differ — `Some(NONE)` a record read
+that said nothing, `None` a state restored from a file written before they
+were kept — persisted that way in the thinking blob and the `/model` cache
+(the key left out only while unknown), and an unknown one is one more
+reason for the startup capability probe (`llm::reasoning::probe_due`),
+whose answer now **keeps the mode the user chose** wherever the fresh
+ladder offers it and leaves a model the listing does not name with
+everything the session knew of it (`llm::reasoning::after_probe`,
+`ModelSession::apply_probe`). `ReasoningSupport::default_mode` — where a
+fresh `/model` pick starts, and the stop tagged `default` — is the
+provider's own default first (OpenRouter's `default_effort`, the ChatGPT
+backend's `default_reasoning_level`, xAI's `default_reasoning_effort`),
+then medium, the ladder's middle, `On`. On a terminal too narrow for every
+label the ones that would touch give way in a fixed order, the knob's never
+(`placed_labels`), the `✓` last of all; the description block is as tall as
+the tallest level's so the page is one height wherever the knob is; on a
+short terminal the page sheds its axis, tag row and subtitle, then its
+title, its rules, its labels and its hint, down to the track alone; the
+hidden cursor seats on the knob; `smoke.sh` Phase 176);
 the **thinking stream** — that reasoning, *shown* (a phase's
 chain-of-thought streams live in the strip wearing the **tool cell's shape**:
 a `● Thinking…` header — the same `TOOL_BULLET` a running tool wears, because
@@ -1728,17 +1831,48 @@ nothing new probes as zero) in
 `docs/checkpoint.md`; the **parallel tool-call batch** (the model's several tool
 calls in one round announced up front so the running one shows live while the
 not-yet-run ones show `⎿ Waiting…`, executed sequentially) in
-`docs/parallel-tools.md`; the **collapsed read/search groups** (Claude Code's
+`docs/parallel-tools.md`; the **collapsed tool groups** (Claude Code's
 non-verbose tool view, the default unless `/settings` **Verbose output** is
 on: a run of `Read` calls and `bash` commands that only read —
 `read_only::read_kind`'s listings, searches and reads, never an image read —
+every other `bash` command as a **shell command** (`Running 1 shell
+command…`, settling as `Ran 1 shell command`, a failed one counted once —
+by its session where it ran in one — as a dim `· 1 errored`, and a
+read's exit never, even one a later step sees, its session traced back
+through the conversation by `app::read_session`), the
+**session steps** working what one left running (`bashsend`, `bashwait`,
+`bashkill`, `bashlist`: `typed into`, `waited on`, `stopped` each session
+once, `listed the running sessions` with its row what it found), and while
+the row shows a command the model described its own `description` as the
+live headline in place of the clauses (`● Run the setup wizard…`, an answer
+or a wait on that command's session borrowing it — never a stop,
+`App::group_headline`), a long command held on the row to the cell header's
+cut (two lines, 160 columns, two rows, then `…` — `ui::tool::header_cut`), the
+row's tail saying how a call
+ended — `(waiting for input)`, `(exit 101)` — and a background launch,
+Ctrl+B or a refusal keeping its cell (`ToolRun::error_kind` deciding what
+ran; `docs/tool-groups.md` *Shell commands*, *Session steps*, `smoke.sh`
+Phase 177) —
 and the `write`/`edit` calls that succeeded in a session's **scratchpad**,
 their own leading clause `Making 1 scratchpad edit +55…` with the edits'
 `+A -D` dim beside it, a scratchpad `write` still being generated
 counted as it streams and its path wrapped under the corner rather than cut
 (`PathDisplay::in_scratchpad` — this session's directory or any session's by
 its layout, so a `/resume` repaints the same line; `docs/tool-groups.md`
-*Scratchpad edits*) —
+*Scratchpad edits*) — and every **MCP call** that ran, a clause of its own
+after the session steps naming the servers it reached and how many calls
+past one (`Calling Deepwiki 2 times…`, `Called Deepwiki, Context7 3 times`,
+`mcp::servers_label`), its row the call as its permission prompt names it
+(`Deepwiki - ask_question(repoName: "…")`, the command row's cut) with a
+clock past two seconds and `(errored)` for a call that ran and failed,
+counted `· 1 errored` after its own clause — the `Calling`/`Called` cells,
+the all-MCP batch cell (`mcp_batch_lines`, `None` outside it) and the
+parallel run's hold (`ui::tool::mcp_run`, `held_run_len`) left to Verbose
+output, which `tool_commit_lines`, `resolved_tools_commit_lines`,
+`held_run_len` and `committed_history` now take, and a prompt's context
+showing the group over one cell for the MCP calls still waiting
+(`ui::tool::mcp_queue_lines`) (`docs/tool-groups.md` *MCP calls*,
+`smoke.sh` Phase 178) —
 is one cell, the live `● Searching for 1 pattern, reading 2 files…` over a
 `⎿` hint naming the calls **one at a time in the order they ran** — a
 queue, not the reference's throttle, which drops the values a fast parallel
@@ -1747,8 +1881,9 @@ batch produces during its hold and so jumps to the last: each value held
 `App::advance_group_hint` stepping it on the boundary's frame clock, a
 closed group resetting it (`docs/tool-groups.md` *The hint row*) — its
 bullet blinking for as long as the group is open, between calls too, then one dim bullet-less `Searched for 1
-pattern, read 2 files (ctrl+o to expand)` line once something that is not a
-read arrives — reply text, a call of another kind, an error, the turn's end;
+pattern, read 2 files (ctrl+o to expand)` line once something that is not
+part of it arrives — reply text, a call of another kind, an error, the turn's
+end;
 the grouping is a property of the history (`app::group_run`, the parallel MCP
 run's pattern), the open group held by the commit path from
 `App::tool_group`'s index on (`App::place_resolved_tool`, the boundary's
@@ -1756,8 +1891,8 @@ run's pattern), the open group held by the commit path from
 out of rebuilds), every thought it held shown only in Ctrl+O — no block
 while it streams, no `Thought for` line once it settles; Ctrl+O always
 verbose, an agent session view per call; the
-dummy's `explore` and `scratchpad` scenarios and `smoke.sh` Phases 146 and
-147, every other phase exporting `ALTER_ZERO_VERBOSE=1`) in
+dummy's `explore`, `scratchpad` and `shell` scenarios and `smoke.sh` Phases
+146, 147, 177 and 178, every other phase exporting `ALTER_ZERO_VERBOSE=1`) in
 `docs/tool-groups.md`; the
 **live-streaming `bash` tool** (a running command
 tails its output — a four-row window ending at the lowest row **still
@@ -3171,8 +3306,8 @@ model's handoff summary invisibly into `App::compact_buffer`,
 `finish_compact` appends a `HistoryItem::Compaction` marker — the transcript,
 recorder, checkpoint keys, and backtrack all untouched — and
 `context::context_messages` derives codex's compacted shape from the *last*
-marker: the 20k-approx-token budget of recent user texts + the
-`SUMMARY_PREFIX\n{summary}` bridge in place of everything before it, the
+marker: the 20k-approx-token budget of recent user texts and hook notes +
+the `SUMMARY_PREFIX\n{summary}` bridge in place of everything before it, the
 `● Context compacted · {before} → {after} tokens` cell the visible record;
 with the model's **context window** known — `/v1/models` `context_length`
 via `ModelEntry::context`, persisted in `config.json`, overridable via
@@ -3185,17 +3320,60 @@ rides every request; before any frame the estimate, the tool schemas'
 included — `tokens::ContextMeter`,
 `docs/token-estimate.md`; **inside an agent
 session view it is the viewed agent's own** — `AgentRun::context_used` /
-`App::context_gauge`, `docs/agent-context-gauge.md`) and the loop **auto-runs** the
-same turn past codex's 90% threshold (`App::should_auto_compact`, one
-attempt per user turn, the cell tagged `· auto`)) in `docs/compact.md`; and
+`App::context_gauge`, `docs/agent-context-gauge.md`) and the conversation
+**compacts in the background** — **`docs/background-compaction.md`**: past a
+start line (the ceiling less 60k, or half the room the cycle had) a running
+turn's round top — measuring from the footer gauge it was spawned with
+until its first usage frame (`CompactionSlot::set_baseline`), the cycle start
+read off the last marker's `after` — sends `StreamEvent::CompactionStart` and
+goes on, the boundary notes the job's `start = history.len()` where the
+event lands (the channel is FIFO) and writes the summary on
+`compact_backend`'s tools-free
+one-off on a worker of its own (`tui::workers::spawn_background_compaction`,
+the stream folded by the pure `compaction::SummaryStream`), held until the
+**ceiling** (the window less the larger of 15% and 16k —
+`compaction::ceiling`, which `auto_compact_threshold` and the `/context`
+reserve read), where the round top sends `CompactionSwap` and the boundary
+appends the marker (`Compaction::kept` — the items recorded since the start,
+a count back from the marker so a rollout reader that skips a record ahead of
+them still keeps them, verbatim, everything before them summarized — and
+`background`, the cell's `· background`), commits the cell in place and
+answers through the shared
+`compaction::CompactionSlot` (the `SteerQueue` shape) with the context
+re-derived from history, which the turn rebuilds its list from
+(`RoundOutcome::Compacted`) — waiting (`CompactionWaiting`, the status verb
+`Compacting…`) only for a summary still unwritten; between turns the loop
+bottom's `Session::tick_background_compaction` starts one past the start
+line and lands one held, so no compaction turn ever blocks a message; a job
+dies with its conversation's **epoch** (`App::history_epoch`, bumped by
+`/clear`, `/resume` and a backtrack — never the render generation; the slot
+is let go of with it) or its start cut back, a job whose start an Esc's
+swapped channel dropped is let go of at the idle loop bottom
+(`CompactionSlot::drop_unknown`), two failures a cycle stop starts, a swap
+that leaves the context still past its ceiling is summarized once more, the
+tail included, and a second stops them for the rest of the turn
+(`MAX_PAST_LANDINGS`, `CompactionSlot::futile` — the old trigger's one
+attempt per turn, without which a window the system prompt and tools alone
+fill compacts for ever), and **a subagent compacts the same way on its own
+thread** — its conversation of record being its own message list, which its
+thread **splices** at its ceiling (`llm::compaction::AgentCompaction`, the
+summary on a tools-free run of the agent loop beside it, its window the
+gauge's rule read off the slot, `CompactionSlot::configure_pinned`/
+`agent_window`), its transcript recording the marker from
+`StreamEvent::CompactionLanded` and the summary's billing from
+`CompactionUsage` — and Phases 51, 171, 172 and 173 drive it between and
+inside turns and in a subagent's session view, `tests/headless.rs` holding
+the swapped request to the one the next turn derives and a subagent past its
+window to finishing) in
+`docs/compact.md`; and
 the **`/settings` menu** (`docs/settings.md`: the knobs that were only ever
 `ALTER_ZERO_*` environment variables — plus a hard-coded `retry::MAX_RETRIES`,
 a hard-coded `agent::MAX_TOOL_ITERATIONS`, and an always-on auto-compaction —
 made *visible and changeable mid-session*
 in the `/model` picker's inline frame, the third composer-replacing picker:
 twenty-two rows (**Hide thinking**, **Verbose output** — **off** by default,
-so a run of reads, searches and listings folds into one collapsed line,
-`docs/tool-groups.md` —, **Show images**, **Image width**,
+so a run of reads, searches, listings and shell commands folds into one
+collapsed line, `docs/tool-groups.md` —, **Show images**, **Image width**,
 **Auto-resize images** — the three from `docs/images.md` — **Animate
 mascot** — the banner mascot's idle animation, read by the frame that poses
 the banner, `docs/mascot-animation.md` — **Error retry**,
@@ -3323,8 +3501,9 @@ reloads or drops `App::user_instructions` at once, **Telemetry** writes its
 own `telemetry.json` and sends today's ping if none has gone yet
 (`Session::apply_telemetry_setting`, skipping the `settings.json` write), and **Hide thinking** /
 **Auto compact** need nothing — they are read where they are used
-(`tui::stream`'s `ThinkingStart` arm and `App::should_auto_compact`), so
-there is no second copy to drift. It persists to its own
+(`tui::stream`'s `ThinkingStart` arm, and `App::compaction_window`, which the
+loop bottom configures the turn's compaction slot from), so there is no
+second copy to drift. It persists to its own
 `~/.alter-zero/settings.json` — beside `config.json` and `permissions.json`,
 one file per feature that owns it — **per working directory**
 (`settings::SettingsFile`, `docs/per-directory-state.md`: one entry per cwd
@@ -3365,11 +3544,33 @@ stored** — the `chatgpt_codex` provider's own token variable resolving
 (`ProvidersFile::signed_in_with`, never the generic `ALTER_ZERO_API_KEY`) —
 every real backend is offered the **`imagegen`** tool, whatever provider the
 session runs on: Codex's client-side `image_gen.imagegen` as a plain function,
-`prompt` + `transparent_background` + `referenced_image_paths` (≤5; every
-picture here has a file, so Codex's `num_last_images_to_include` is not
-ported), no size, quality or model (Codex sends `gpt-image-2`, `auto`,
-`auto`). The pure core is `src/llm/imagegen/` — the spec, the checked
-arguments (unknown ones refused by name, Codex's `deny_unknown_fields`), the
+`prompt` + `transparent_background` + `referenced_image_paths` (≤5) or
+`num_last_images_to_include` (1–5, the bounds stated in the schema; never
+beside paths, an empty list naming none), the way to name a picture with no
+file — an MCP tool's: the newest
+`n` image parts of the request the model wrote the call against, oldest
+first, a repeat counted twice, sent as the conversation's own copies
+(`imagegen::ConversationImages`, recorded by the lead's and a subagent's
+round closure in `llm::backend` for the executor to read, so a call never
+sees a picture its own round just added; fewer than asked refused before
+anything is sent), no size, quality or `n` (the request sends `auto` and
+`auto`, the backend choosing); the model
+is `gpt-image-2.6-sunburst` (`IMAGE_MODEL`) — a backend refusing it by name
+(a 400/404/422 whose error's `param` is `model`, whose code names an unknown
+model, or whose message names it, `refuses_model`) is asked once more with
+`gpt-image-2`
+(`FALLBACK_IMAGE_MODEL`, `with_model_fallback` around the retries; such a
+refusal bills nothing, an Esc while it comes back sends nothing more, and the
+older model failing too fails with both answers, `ImagegenError::FellBack`)
+and the model's note saying what made the picture (`Made::note`), the cell
+a dim `⎿ Made with gpt-image-2 (Images 2.6 not available)` row
+(`Made::cell_note` → `ToolOutcome::note`, which `run_agent` raises as the
+call's `StreamEvent::ToolNote` provenance row) — unless
+`ALTER_ZERO_IMAGEGEN_MODEL` names another for the run (`ImagegenSetup::model`,
+read at bootstrap), whose refusal stands; tried live, the backend took the
+2.6 model. The pure core is `src/llm/imagegen/` —
+the spec, the checked arguments (unknown ones refused by name, Codex's
+`deny_unknown_fields`), the
 typed body (a `BodySource`, references as the session's shared
 `AttachmentUrl` encodings, an edit's body streamed), the fact line
 `Generated image (PNG, WxH, size) saved to {path}` (`format_generated` /
@@ -4266,7 +4467,7 @@ live in the pure `file_search` module, and the `/resume` primitives
 Typing a bare `/token` opens a **slash-command palette** below the input box (a
 third live-region band): `App::command_menu` holds the highlight, the registry
 `app::COMMANDS` (`SlashCommand { name, description, effect }` — currently
-`/clear`, `/copy`, `/export`, `/init`, `/compact`, `/context`, `/usage`, `/resume`, `/model`, `/login`, `/settings`, `/theme`, `/mascot`, `/spinner`, `/hooks`, `/skills`, `/mcp`, `/plugins`, `/donate`, `/sponsor`, `/discord`, `/secrets`, and `/quit` — plus, right after `/model`, one row per speed tier the active model lists, `/fast`, `/ultrafast`, built from the listing by `App::commands` rather than registered, `docs/fast-mode.md`) is filtered by `matching_commands`, and ↑/↓ scroll / Tab+Enter run
+`/clear`, `/copy`, `/export`, `/init`, `/compact`, `/context`, `/usage`, `/resume`, `/model`, `/effort`, `/login`, `/settings`, `/theme`, `/mascot`, `/spinner`, `/hooks`, `/skills`, `/mcp`, `/plugins`, `/donate`, `/sponsor`, `/discord`, `/secrets`, and `/quit` — plus, right after `/model`, one row per speed tier the active model lists, `/fast`, `/ultrafast`, built from the listing by `App::commands` rather than registered, `docs/fast-mode.md`) is filtered by `matching_commands`, and ↑/↓ scroll / Tab+Enter run
 the highlighted command. It lists five commands at a time (`MENU_MAX_COMMANDS`,
 the window centered on the highlight) over a dim `(n/total)` counter in the
 names' column — the pickers' counter, saying which match the highlight is on of
@@ -4279,13 +4480,16 @@ dispatches an `Action`
 (`/clear`→`Clear`, `/quit`→`Quit` (there is no `/help`: the palette itself is
 the list of commands), **`/copy`→`Copy(String)`** — codex's `/copy`:
 the pure core picks the last assistant message (`App::last_assistant_text`) and
-the loop writes it to the system clipboard, arboard with an OSC 52 fallback for
-headless/SSH/tmux, then shows a transient `Copied last message to clipboard` toast
+the loop writes it to the system clipboard. That is arboard, then the user's
+terminal: through `tmux load-buffer -w` inside tmux, whose default
+`set-clipboard external` drops an application's own OSC 52, and through an OSC
+52 escape elsewhere. The terminal half always runs inside a multiplexer and
+over SSH, and is the fallback on a desktop. Then it shows a transient `Copied last message to clipboard` toast
 (or a red `Copy failed` toast; with no response yet the pure core returns
 `Toast(COPY_EMPTY_NOTICE)` instead — the `/export`/`/compact` empty rule — so
 `No agent response to copy` is an info toast) — **a self-clearing
 line above the box, not a scrollback bullet** (`docs/toast.md`); the clipboard write is
-the I/O boundary, the `base64`/OSC 52 framing a tested pure core in `clipboard`;
+the I/O boundary, the copy's routing and the `base64`/OSC 52 framing a tested pure core in `clipboard`;
 see `docs/copy.md`, **and `/resume`→`OpenResumePicker`** — codex's `/resume`:
 every conversation records to a rollout JSONL file (the recorder + dir scan at
 the boundary, the format/parse in the pure `session` module) and the command
@@ -4378,8 +4582,11 @@ anything) — in front of the post-`/compact` shape too, never entering
 counts it.
 **`/compact`→`Compact`** —
 codex's manual compaction (`docs/compact.md`): the loop runs the summarization
-turn on a one-off tools-free `LlmBackend::configure(cfg, system_prompt,
-false)` (the dummy scripts a text-only summary), the reply diverts into
+turn on a one-off tools-free `LlmBackend::configure(cfg,
+Some(COMPACT_SYSTEM_PROMPT), false)` over `context::conversation_messages` —
+the summarizer's own system prompt and the conversation alone, never the
+agent's persona or a `<system-reminder>` (`docs/background-compaction.md`,
+`smoke.sh` Phase 170; the dummy scripts a text-only summary), the reply diverts into
 `App::compact_buffer` (never rendered), and `StreamDone` appends the
 `HistoryItem::Compaction` marker + commits the cyan `● Context compacted`
 cell; mid-turn it is rejected with a `Toast` like `/resume`, an empty derived
@@ -4811,7 +5018,11 @@ but bug fixes still get a failing test first (TDD applies to fixes too).
   (empty, or cut off at the output cap: `RoundOutcome::CutOff`, read off each
   wire's stop reason by `StreamOutcome::stop_reason`) is answered with a
   continuation prompt recorded as a `HookNote`, two in a row at most, then a
-  red error (`docs/unfinished-replies.md`). The pure pieces — the tool defs +
+  red error (`docs/unfinished-replies.md`); a call the cap cut off part-way
+  never runs — answered as cut off where the wire kept it half an object,
+  named by the continuation where the wire dropped it
+  (`StreamOutcome::unfinished_call`), its streaming preview dropped with its
+  round (`ToolDrafts::drop_unannounced`). The pure pieces — the tool defs +
   edit engine (`llm::tools`), the streamed `tool_calls` accumulator
   (`llm::openai::ToolCallAccumulator`), and the loop itself — are unit-tested;
   the executor's file/process I/O is boundary code. Tools are on by default,
@@ -4856,7 +5067,7 @@ but bug fixes still get a failing test first (TDD applies to fixes too).
   `context::reconstruct_arguments` replays them whenever they parse as an
   object — so a `write`'s `content`, an `edit`'s two strings and a `bash`
   call's `wait` all ride the *call* now instead of being rebuilt from
-  `{"path": …}`, with the old per-tool reconstruction left as the fallback
+  `{"file_path": …}`, with the old per-tool reconstruction left as the fallback
   for pre-field rollouts and the `!` shell. Both file schemas close with the
   matching sentence (*do not read the file back to check it*), since a model
   that cannot see why the result shrank reaches for a verifying `read` that

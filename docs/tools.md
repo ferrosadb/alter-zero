@@ -43,14 +43,27 @@ definitions + JSON schemas live in [`llm::tools`](../src/llm/tools.rs)
 | `bashwait` | `session_id` (req), `wait` (opt, seconds — default 120) | wait for new output, the exit or a question; `wait: 0` just checks |
 | `bashkill` | `session_id` (req) | stop a command and everything it started — `SIGINT`, `SIGTERM`, then `SIGKILL` |
 | `bashlist` | — | the running sessions: id, command, runtime, whether each waits for input |
-| `read` | `path` (req — absolute, like the other two), `offset` (opt 1-based line), `limit` (opt, default 2000 lines) | read the file: text returns numbered lines (a dynamic-width gutter); an **image** (png/jpg/jpeg/gif/webp) is attached visually so the model can see it (`offset`/`limit` ignored — see "Image reads" below) |
-| `write` | `path` (req — the schema asks for an **absolute** path), `content` (req) | create parent dirs, write the file; **show** `Wrote {N} lines to {path}` over the numbered contents for a new file, or the numbered diff hunks vs the previous content — the head's path shown cwd-relative (`tools::display_path`, `../` climbs outside the cwd), the `● Write({path})` header by the TUI's own rule ("Path display" below) — while the *model* reads a one-line ack |
-| `edit` | `path` (req — absolute, like `write`'s), `old_string` (req), `new_string` (req), `replace_all` (opt) | exact string replacement; error if `old_string` is absent, or non-unique without `replace_all`; **show** `Updated {path} (+A -D)` over the numbered diff hunks, the path shown cwd-relative like `write`'s — the model again reads the ack |
+| `read` | `file_path` (req — absolute, like the other two), `offset` (opt 1-based line), `limit` (opt, default 2000 lines) | read the file: text returns numbered lines (a dynamic-width gutter); an **image** (png/jpg/jpeg/gif/webp) is attached visually so the model can see it (`offset`/`limit` ignored — see "Image reads" below) |
+| `write` | `file_path` (req — the schema asks for an **absolute** path), `content` (req) | create parent dirs, write the file; **show** `Wrote {N} lines to {path}` over the numbered contents for a new file, or the numbered diff hunks vs the previous content — the head's path shown cwd-relative (`tools::display_path`, `../` climbs outside the cwd), the `● Write({path})` header by the TUI's own rule ("Path display" below) — while the *model* reads a one-line ack |
+| `edit` | `file_path` (req — absolute, like `write`'s), `old_string` (req), `new_string` (req), `replace_all` (opt) | exact string replacement; error if `old_string` is absent, or non-unique without `replace_all`; **show** `Updated {path} (+A -D)` over the numbered diff hunks, the path shown cwd-relative like `write`'s — the model again reads the ack |
 
 `read`/`write`/`edit` are separate JSON tools rather than one `apply_patch`
 grammar: they work on any function-calling model, and `edit`'s exact
 `old_string`→`new_string` contract (Claude Code's) is simpler and safer for
 arbitrary models than fuzzy-context patch matching.
+
+**The file is `file_path`.** All three name their file `file_path`, Claude
+Code's spelling: a model trained on its tools writes the key it expects, and
+a hook written for Claude Code reads the same `tool_input` here
+(`jq -r '.tool_input.file_path'`, `docs/hooks.md`). The parameter was called
+`path` before, and that name still parses — a serde alias on the argument
+structs, and `tools::FILE_PATH_KEYS` for the readers that never parse a whole
+call: the header summary, the streaming `write` preview
+(`docs/write-streaming.md`) and the picture an image `read` shows. A resumed
+conversation replays its calls verbatim, and a model copying them is not
+refused for the spelling; only the schema stopped offering it. A call
+recorded before calls kept their raw arguments is rebuilt under `file_path`
+(`docs/context.md`).
 
 Other tools attach conditionally, each enabled by the boundary handing the
 backend the state it needs: `agent` (`docs/agent-tool.md`),
@@ -203,7 +216,13 @@ cores in `llm::tools`:
   (`docs/tool-streaming.md`).
 - **`read`** — reads the file; a text file applies `offset`/`limit`, formats
   numbered lines (`format_read`, pure), byte-caps the result; an image file
-  takes the image branch below.
+  takes the image branch below. A text file is read as a **stream**
+  (`tools::read_window`): the lines before the window are counted and passed
+  over and the window is kept only as far as the cap, so fifty lines of a
+  200 MB log cost the fifty lines — the same output, byte for byte, as
+  formatting the whole file (`docs/memory.md`, *A read held the whole
+  file*). The stream gives way to Esc, so a file with no end (`/dev/zero`)
+  cannot hold the turn's thread.
 - **`write`** — creates parent dirs, writes, and **displays** `describe_change`:
   a brand-new
   file is a `Wrote {N} lines to <path>` head over the **numbered contents**
@@ -348,7 +367,15 @@ plots it just generated.
 - **Size cap**: `READ_IMAGE_MAX_BYTES` (3.75 MB raw, so the base64 form stays
   under the strictest mainstream provider's 5 MB per-image limit — Claude
   Code's own bound). An oversized file fails with a recoverable "downscale or
-  convert it with a bash command first".
+  convert it with a bash command first". A file past 64 MiB, more than the
+  downscale will decode, is never read whole: its header is sniffed and sized
+  through a buffered reader, and what is sent of it is a copy an earlier turn
+  shrank, else nothing — the answer a whole read gave, without the gigabytes a
+  mis-named disk image used to cost (`read_large_image`). A JPEG is sized off
+  its frame header (`images::jpeg::frame_size`, seeking past the metadata
+  segments ahead of it), since the image decoder reads a whole JPEG before it
+  parses one: a 128 MiB photo's read cost 128 MiB that way, and costs a few
+  kilobytes now.
 - **Rendering**: the cell shows the fact line as a plain `⎿` output block —
   `ui::parse_file_cell` requires the numbered gutter and falls back to the
   legacy rendering, and the terminal can't show pixels anyway (same stance as

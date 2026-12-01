@@ -110,6 +110,15 @@ pub struct ToolOutcome {
     /// a command stopped at its time limit. A failed outcome that names none
     /// is the tool's own failure ([`ToolOutcome::run`]).
     pub error_kind: Option<crate::stream::ToolErrorKind>,
+    /// `Some(text)` when the executor knows something about **how the call
+    /// ran** that its cell should say — an image the older model made
+    /// (`docs/imagegen.md` *The model*). The agent loop raises it as a
+    /// `StreamEvent::ToolNote`, the provenance channel an approval and a
+    /// hook already use, so it is the resolved cell's dim `⎿` row, in the
+    /// Ctrl+O transcript and the rollout too
+    /// ([`crate::app::ToolCall::approval_note`]). `None` for every other
+    /// outcome.
+    pub note: Option<String>,
 }
 
 impl ToolOutcome {
@@ -127,6 +136,7 @@ impl ToolOutcome {
             context: None,
             exit_code: None,
             error_kind: None,
+            note: None,
         }
     }
 
@@ -145,6 +155,7 @@ impl ToolOutcome {
             context: None,
             exit_code: None,
             error_kind: None,
+            note: None,
         }
     }
 
@@ -164,7 +175,15 @@ impl ToolOutcome {
             context: None,
             exit_code: None,
             error_kind: None,
+            note: None,
         }
+    }
+
+    /// Say how the call ran on its cell's dim row ([`Self::note`]).
+    #[must_use]
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
     }
 
     /// Mark the output as truncated at the byte cap.
@@ -1008,7 +1027,7 @@ fn read_spec() -> Value {
         json!({
             "type": "object",
             "properties": {
-                "path": {
+                "file_path": {
                     "type": "string",
                     "description": "The absolute path to the file to read."
                 },
@@ -1022,7 +1041,7 @@ fn read_spec() -> Value {
                     "description": "Maximum number of lines to read."
                 }
             },
-            "required": ["path"],
+            "required": ["file_path"],
             "additionalProperties": false
         }),
     )
@@ -1039,7 +1058,7 @@ fn write_spec() -> Value {
         json!({
             "type": "object",
             "properties": {
-                "path": {
+                "file_path": {
                     "type": "string",
                     "description": "The absolute path to the file to write \
                         (must be absolute, not relative)."
@@ -1049,7 +1068,7 @@ fn write_spec() -> Value {
                     "description": "The full contents to write to the file."
                 }
             },
-            "required": ["path", "content"],
+            "required": ["file_path", "content"],
             "additionalProperties": false
         }),
     )
@@ -1067,7 +1086,7 @@ fn edit_spec() -> Value {
         json!({
             "type": "object",
             "properties": {
-                "path": {
+                "file_path": {
                     "type": "string",
                     "description": "The absolute path to the file to modify."
                 },
@@ -1085,7 +1104,7 @@ fn edit_spec() -> Value {
                         a unique match. Defaults to false."
                 }
             },
-            "required": ["path", "old_string", "new_string"],
+            "required": ["file_path", "old_string", "new_string"],
             "additionalProperties": false
         }),
     )
@@ -1447,10 +1466,46 @@ fn effective_session_timeout_ms(timeout: Option<u64>) -> u64 {
         .clamp(1, BASH_MAX_TIMEOUT_MS)
 }
 
+/// The names a file tool's file arrives under, in the order they are read:
+/// `file_path`, the parameter — Claude Code's spelling, so a model trained on
+/// its tools and a hook written for them read the same key — then `path`, its
+/// name before, still taken because a resumed conversation replays calls made
+/// with it (`docs/tools.md`). The argument structs below say the same with a
+/// serde alias; this is the list for the readers that never parse a whole
+/// call — the header summary, the streaming preview, the inline picture.
+pub const FILE_PATH_KEYS: [&str; 2] = ["file_path", "path"];
+
+/// The file a file tool's arguments name, under either of
+/// [`FILE_PATH_KEYS`] — `None` when neither is a string.
+#[must_use]
+pub fn file_path_arg(arguments: &Value) -> Option<&str> {
+    FILE_PATH_KEYS
+        .iter()
+        .find_map(|key| arguments.get(*key))
+        .and_then(Value::as_str)
+}
+
+/// The file a file tool's arguments name when they are no whole JSON object
+/// — a call the output cap cut off part-way (`docs/unfinished-replies.md`):
+/// read as the streaming preview reads them, so a path that closed before the
+/// cut names the file and one still arriving names nothing.
+fn partial_file_path(arguments: &str) -> Option<String> {
+    let mut scanner = crate::app::ArgsScanner::default();
+    scanner.feed(arguments);
+    FILE_PATH_KEYS
+        .iter()
+        .find_map(|key| scanner.field(key))
+        .filter(|field| field.closed)
+        .map(|field| field.value.clone())
+}
+
 /// Parsed `read` arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ReadArgs {
-    pub path: String,
+    /// The file to read — sent as `file_path`, or as `path`, the name it had
+    /// before ([`FILE_PATH_KEYS`]).
+    #[serde(alias = "path")]
+    pub file_path: String,
     #[serde(default, deserialize_with = "lenient::count_usize")]
     pub offset: Option<usize>,
     #[serde(default, deserialize_with = "lenient::count_usize")]
@@ -1460,14 +1515,18 @@ pub struct ReadArgs {
 /// Parsed `write` arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WriteArgs {
-    pub path: String,
+    /// The file to write — `file_path`, or the old `path` ([`FILE_PATH_KEYS`]).
+    #[serde(alias = "path")]
+    pub file_path: String,
     pub content: String,
 }
 
 /// Parsed `edit` arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct EditArgs {
-    pub path: String,
+    /// The file to edit — `file_path`, or the old `path` ([`FILE_PATH_KEYS`]).
+    #[serde(alias = "path")]
+    pub file_path: String,
     pub old_string: String,
     pub new_string: String,
     #[serde(default, deserialize_with = "lenient::flag")]
@@ -1584,16 +1643,22 @@ pub fn display_name(name: &str) -> String {
 /// line (`docs/agent-tool.md`).
 #[must_use]
 pub fn call_description(name: &str, arguments: &str) -> Option<String> {
+    /// The one field read — the command beside it is skipped, never copied:
+    /// the collapsed group reads this every frame, and a command can be a
+    /// heredoc of a whole file (`docs/memory.md`).
+    #[derive(Deserialize)]
+    struct Described {
+        #[serde(default)]
+        description: Option<String>,
+    }
     if name != "bash" {
         return None;
     }
-    let value: Value = serde_json::from_str(arguments.trim()).ok()?;
-    value
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::trim)
+    let described: Described = serde_json::from_str(arguments.trim()).ok()?;
+    described
+        .description
+        .map(|d| d.trim().to_string())
         .filter(|d| !d.is_empty())
-        .map(str::to_string)
 }
 
 /// A short one-line summary of a tool call for the cell header's `(args)` —
@@ -1654,7 +1719,10 @@ pub fn summarize_call(name: &str, arguments: &str) -> String {
     let summary = match name {
         // Handled above; an unparseable call falls back to the flatten below.
         "bash" => None,
-        "read" | "write" | "edit" => field("path"),
+        "read" | "write" | "edit" => match value.as_ref() {
+            Some(value) => file_path_arg(value).map(str::to_string),
+            None => Some(partial_file_path(arguments).unwrap_or_default()),
+        },
         AGENT_TOOL_NAME => field("description"),
         // `● Skill(dataviz)` — the name alone, the reference's header. The
         // optional `args` stay out of it: they are prose, and the cell has
@@ -2007,6 +2075,146 @@ pub fn format_read(content: &str, offset: Option<usize>, limit: Option<usize>) -
         out.pop();
     }
     out
+}
+
+/// What a text `read` returns: [`format_read`]'s numbered window cut by
+/// [`truncate_output`] — or nothing, for a file with no bytes at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadWindow {
+    /// The file is empty.
+    Empty,
+    /// The numbered window (or the past-the-end note), and whether the cap
+    /// cut it.
+    Text(String, bool),
+}
+
+/// [`format_read`] then [`truncate_output`] over a file read as a **stream**:
+/// the lines before the window are counted and passed over, the window's
+/// text is kept only as far as `max_bytes` can show, and the lines after it
+/// are counted only as far as the gutter's width needs. A read of fifty
+/// lines of a 200 MB log costs the fifty lines, where reading the file whole
+/// cost the log, and twice the log when it was not valid UTF-8
+/// (`docs/memory.md`, *A read held the whole file*).
+///
+/// The result is the whole file's: decoding lossily a line at a time is the
+/// whole decoding (a `\n` byte never sits inside a UTF-8 sequence), and
+/// numbering and decoding never shrink text, so the window's raw bytes up to
+/// the cap and one character past it are all the cut can show.
+pub fn read_window(
+    mut reader: impl std::io::BufRead,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    max_bytes: usize,
+) -> std::io::Result<ReadWindow> {
+    /// One window line as far as the cap keeps it.
+    struct Kept {
+        bytes: Vec<u8>,
+        /// Every byte of the line is here, its `\n` seen.
+        whole: bool,
+    }
+    let start = offset.unwrap_or(1).max(1); // 1-based
+    let limit = limit.unwrap_or(READ_DEFAULT_LIMIT);
+    // The line number one past the window.
+    let past = start.saturating_add(limit);
+    // Lines past this one cannot change the result: the window is known to
+    // end at `past`, and the file to reach the window.
+    let enough = past.saturating_sub(1).max(start);
+    // Four bytes past the cap: one character, whole, beyond the cut.
+    let budget = max_bytes.saturating_add(4);
+    let mut lines = 0usize; // complete lines seen
+    let mut open = false; // bytes seen since the last `\n`
+    let mut any = false;
+    let mut kept: Vec<Kept> = Vec::new();
+    let mut kept_bytes = 0usize;
+    let mut cut = false;
+    'read: loop {
+        // A read a signal interrupted is read again, as reading the file
+        // whole retried it.
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if buf.is_empty() {
+            break;
+        }
+        any = true;
+        let mut at = 0;
+        while at < buf.len() {
+            let rest = &buf[at..];
+            let newline = rest.iter().position(|&byte| byte == b'\n');
+            let piece = &rest[..newline.unwrap_or(rest.len())];
+            let number = lines + 1;
+            if (start..past).contains(&number) {
+                if !open {
+                    kept.push(Kept {
+                        bytes: Vec::new(),
+                        whole: true,
+                    });
+                }
+                let line = kept.last_mut().expect("the line just opened");
+                let room = budget.saturating_sub(kept_bytes);
+                if piece.len() > room {
+                    cut = true;
+                    line.whole = false;
+                }
+                let take = piece.len().min(room);
+                line.bytes.extend_from_slice(&piece[..take]);
+                kept_bytes += take;
+            }
+            match newline {
+                Some(newline) => {
+                    lines += 1;
+                    open = false;
+                    at += newline + 1;
+                    if lines >= enough {
+                        break 'read;
+                    }
+                }
+                None => {
+                    open = true;
+                    at = buf.len();
+                }
+            }
+        }
+        let consumed = at;
+        reader.consume(consumed);
+    }
+    if !any {
+        return Ok(ReadWindow::Empty);
+    }
+    // A last line with no `\n` is a line; a `\n` ending the file opens none.
+    let total = lines + usize::from(open);
+    if total < start && lines < enough {
+        let note = format!(
+            "(file has {total} line{}; offset {start} is past the end)",
+            if total == 1 { "" } else { "s" }
+        );
+        let (text, truncated) = truncate_output(note, max_bytes);
+        return Ok(ReadWindow::Text(text, truncated));
+    }
+    let end = if lines >= enough {
+        past
+    } else {
+        past.min(total + 1)
+    };
+    let width = (end - 1).max(1).to_string().len();
+    let mut out = String::new();
+    for (i, line) in kept.iter().enumerate() {
+        // `lines()` drops the `\r` of a `\r\n`, and only that one.
+        let ended = line.whole && start + i <= lines;
+        let bytes = match line.bytes.strip_suffix(b"\r") {
+            Some(stripped) if ended => stripped,
+            _ => &line.bytes[..],
+        };
+        let n = start + i;
+        out.push_str(&format!("{n:>width$} {}\n", String::from_utf8_lossy(bytes)));
+    }
+    if out.ends_with('\n') {
+        out.pop();
+    }
+    let (text, truncated) = truncate_output(out, max_bytes);
+    Ok(ReadWindow::Text(text, truncated || cut))
 }
 
 /// The compact display form of a file tool's `path` for the summary line —
@@ -2837,6 +3045,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn read_window_is_format_read_over_the_whole_file() {
+        let files: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"a".to_vec(),
+            b"a\n".to_vec(),
+            b"\n".to_vec(),
+            b"\n\n".to_vec(),
+            b"one\ntwo\r\nthree\r\n\r\nfour".to_vec(),
+            b"tail\r".to_vec(),
+            b"x\r\r\ny\r".to_vec(),
+            b"bad \xE2\x82\nbytes \xFF\xFE end\n\xF0\x9F\x98".to_vec(),
+            "猫 cat\n🐈‍⬛ black cat\n".repeat(50).into_bytes(),
+            (0..300)
+                .map(|i| format!("{i}\n"))
+                .collect::<String>()
+                .into_bytes(),
+            ("x".repeat(5000) + "\n" + &"y".repeat(3000)).into_bytes(),
+            ("ä".repeat(70) + "\r\n").repeat(40).into_bytes(),
+        ];
+        let offsets = [
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(7),
+            Some(299),
+            Some(301),
+            Some(10_000),
+        ];
+        let limits = [None, Some(0), Some(1), Some(3), Some(50), Some(2_000)];
+        for bytes in &files {
+            let content = String::from_utf8_lossy(bytes);
+            for offset in offsets {
+                for limit in limits {
+                    for max_bytes in [0, 1, 2, 5, 64, 100, 999, 64 * 1024] {
+                        let expected = if content.is_empty() {
+                            ReadWindow::Empty
+                        } else {
+                            let (text, truncated) =
+                                truncate_output(format_read(&content, offset, limit), max_bytes);
+                            ReadWindow::Text(text, truncated)
+                        };
+                        // Small buffers put every chunk edge inside a line,
+                        // a `\r\n` and a multi-byte character.
+                        for capacity in [1, 3, 8192] {
+                            let reader = std::io::BufReader::with_capacity(capacity, &bytes[..]);
+                            let got = read_window(reader, offset, limit, max_bytes)
+                                .expect("an in-memory read");
+                            assert_eq!(
+                                got,
+                                expected,
+                                "{:?} offset {offset:?} limit {limit:?} cap {max_bytes} buffer {capacity}",
+                                String::from_utf8_lossy(&bytes[..bytes.len().min(40)])
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tool_specs_offers_the_named_tools() {
         let specs = tool_specs();
         let names: Vec<&str> = specs
@@ -3504,7 +3774,48 @@ mod tests {
         let bash = &specs[0]["function"]["parameters"]["required"];
         assert_eq!(*bash, json!(["command"]));
         let edit = &specs[3]["function"]["parameters"]["required"];
-        assert_eq!(*edit, json!(["path", "old_string", "new_string"]));
+        assert_eq!(*edit, json!(["file_path", "old_string", "new_string"]));
+    }
+
+    #[test]
+    fn the_file_tools_name_their_file_file_path() {
+        // Claude Code's spelling, so a model trained on its tools and a hook
+        // written for them read the same key — listed first, so a model that
+        // writes the keys in the schema's order names the file before its
+        // content (docs/tools.md).
+        for spec in [read_spec(), write_spec(), edit_spec()] {
+            let name = spec["function"]["name"].as_str().unwrap().to_string();
+            let params = &spec["function"]["parameters"];
+            let properties = params["properties"].as_object().unwrap();
+            assert_eq!(
+                properties.keys().next().map(String::as_str),
+                Some("file_path"),
+                "{name}: {params}"
+            );
+            assert!(
+                !properties.contains_key("path"),
+                "{name} still offers `path`: {params}"
+            );
+            assert_eq!(params["required"][0], "file_path", "{name}: {params}");
+        }
+    }
+
+    #[test]
+    fn the_file_tools_read_file_path_and_still_take_the_old_path() {
+        // `path`, the parameter's old name, still parses: a resumed
+        // conversation replays calls made with it, and a model copying them
+        // is not refused for it (docs/tools.md).
+        let write: WriteArgs = parse_args(r#"{"file_path":"a.py","content":"x"}"#).unwrap();
+        assert_eq!(write.file_path, "a.py");
+        let old: WriteArgs = parse_args(r#"{"path":"a.py","content":"x"}"#).unwrap();
+        assert_eq!(old.file_path, "a.py");
+        let read: ReadArgs = parse_args(r#"{"file_path":"b.txt","offset":3}"#).unwrap();
+        assert_eq!(read.file_path, "b.txt");
+        let edit: EditArgs =
+            parse_args(r#"{"file_path":"c.rs","old_string":"x","new_string":"y"}"#).unwrap();
+        assert_eq!(edit.file_path, "c.rs");
+        let missing = parse_args::<WriteArgs>(r#"{"content":"x"}"#).unwrap_err();
+        assert!(missing.contains("`file_path`"), "{missing}");
     }
 
     #[test]
@@ -3665,13 +3976,44 @@ mod tests {
             "cargo test"
         );
         assert_eq!(
-            summarize_call("read", r#"{"path":"src/app.rs","offset":10}"#),
+            summarize_call("read", r#"{"file_path":"src/app.rs","offset":10}"#),
             "src/app.rs"
         );
+        assert_eq!(
+            summarize_call("edit", r#"{"file_path":"a/b.rs","old_string":"x"}"#),
+            "a/b.rs"
+        );
+        assert_eq!(
+            summarize_call("write", r#"{"file_path":"c.py","content":"x"}"#),
+            "c.py"
+        );
+        // The parameter's old name still names the file: a resumed
+        // conversation's calls were made with it (docs/tools.md).
         assert_eq!(
             summarize_call("edit", r#"{"path":"a/b.rs","old_string":"x"}"#),
             "a/b.rs"
         );
+    }
+
+    #[test]
+    fn a_file_call_cut_off_mid_arguments_still_names_its_file() {
+        // The output cap can stop a `write` part-way through its content:
+        // the arguments never close, but a path that came first did — and the
+        // cell answering the call should say which file was not written
+        // (docs/unfinished-replies.md), not show half a JSON object.
+        assert_eq!(
+            summarize_call("write", r#"{"file_path":"/tmp/a.py","content":"print("#),
+            "/tmp/a.py"
+        );
+        assert_eq!(
+            summarize_call("edit", r#"{"path":"b.rs","old_string":"fn ma"#),
+            "b.rs",
+            "the old name too"
+        );
+        // A path still arriving names nothing — and neither do the raw
+        // arguments, which only spelled half an object.
+        assert_eq!(summarize_call("write", r#"{"content":"x = 1"#), "");
+        assert_eq!(summarize_call("write", r#"{"file_path":"/tmp/a"#), "");
     }
 
     #[test]
@@ -3834,6 +4176,309 @@ mod tests {
     fn format_read_notes_an_offset_past_the_end() {
         let out = format_read("only one line", Some(5), None);
         assert!(out.contains("past the end"), "got {out}");
+    }
+
+    // --- the streamed read against the whole-file read (docs/tools.md) ---
+
+    /// [`read_window`] in the shape the oracle tests below ask it in: any
+    /// reader, through a buffer; `None` for an empty file.
+    fn read_numbered(
+        reader: impl std::io::Read,
+        offset: Option<usize>,
+        limit: Option<usize>,
+        max_bytes: usize,
+    ) -> std::io::Result<Option<(String, bool)>> {
+        let window = read_window(std::io::BufReader::new(reader), offset, limit, max_bytes)?;
+        Ok(match window {
+            ReadWindow::Empty => None,
+            ReadWindow::Text(text, truncated) => Some((text, truncated)),
+        })
+    }
+
+    /// The `read` tool's text path as it was, with the whole file in memory:
+    /// decoded lossily, numbered by [`format_read`], cut by
+    /// [`truncate_output`] — the oracle [`read_numbered`] is held to, byte for
+    /// byte. `None` for an empty file.
+    fn read_whole(
+        bytes: &[u8],
+        offset: Option<usize>,
+        limit: Option<usize>,
+        max_bytes: usize,
+    ) -> Option<(String, bool)> {
+        let content = String::from_utf8_lossy(bytes);
+        if content.is_empty() {
+            return None;
+        }
+        Some(truncate_output(
+            format_read(&content, offset, limit),
+            max_bytes,
+        ))
+    }
+
+    /// The next of a sequence of pseudo-random numbers (SplitMix64).
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A file read a few bytes at a time — every split a read can make:
+    /// inside a character, between a `\r` and its `\n`, at a line's end —
+    /// with a read interrupted by a signal now and then, which is retried.
+    struct Trickle<'a> {
+        bytes: &'a [u8],
+        state: u64,
+    }
+
+    impl std::io::Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let roll = next_random(&mut self.state);
+            if roll.is_multiple_of(11) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let n = (roll % 7 + 1) as usize;
+            let n = n.min(self.bytes.len()).min(buf.len());
+            buf[..n].copy_from_slice(&self.bytes[..n]);
+            self.bytes = &self.bytes[n..];
+            Ok(n)
+        }
+    }
+
+    /// `read_numbered` over `bytes` — read whole and read a few bytes at a
+    /// time — answers what the whole-file composition answered.
+    fn assert_streams_like_the_whole_file(
+        bytes: &[u8],
+        offset: Option<usize>,
+        limit: Option<usize>,
+        max_bytes: usize,
+        seed: u64,
+    ) {
+        let want = read_whole(bytes, offset, limit, max_bytes);
+        let whole = read_numbered(std::io::Cursor::new(bytes), offset, limit, max_bytes)
+            .expect("an in-memory read cannot fail");
+        assert_eq!(
+            whole, want,
+            "{bytes:?} offset {offset:?} limit {limit:?} cap {max_bytes}"
+        );
+        let trickle = Trickle { bytes, state: seed };
+        let trickled =
+            read_numbered(trickle, offset, limit, max_bytes).expect("interruptions are retried");
+        assert_eq!(
+            trickled, want,
+            "read a few bytes at a time: {bytes:?} offset {offset:?} limit {limit:?} cap \
+             {max_bytes}"
+        );
+    }
+
+    /// The pieces a generated file is made of: text in every width UTF-8
+    /// has, both line endings and a bare `\r`, and bytes that are not UTF-8
+    /// — lone, truncated, and next to the line breaks.
+    const READ_PIECES: &[&[u8]] = &[
+        b"a",
+        b"bcd",
+        b" ",
+        b"\t",
+        b"\n",
+        b"\n",
+        b"\n",
+        b"\r",
+        b"\r\n",
+        b"\r\n",
+        "\u{e9}".as_bytes(),
+        "\u{65e5}".as_bytes(),
+        "\u{1F600}".as_bytes(),
+        b"\xff",
+        b"\x80",
+        b"\xe2\x82",
+        b"\xf0\x9f\x98",
+        b"\xc3",
+        b"\0",
+    ];
+
+    /// A generated file of about `pieces` pieces, some of them repeated into
+    /// long lines.
+    fn generated_file(state: &mut u64, pieces: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for _ in 0..pieces {
+            let piece = READ_PIECES[(next_random(state) % READ_PIECES.len() as u64) as usize];
+            let repeat = if next_random(state).is_multiple_of(40) {
+                (next_random(state) % 300) as usize
+            } else {
+                1
+            };
+            for _ in 0..repeat {
+                bytes.extend_from_slice(piece);
+            }
+        }
+        bytes
+    }
+
+    /// An offset or a limit worth trying on a file of `lines` lines: none,
+    /// the edges, around the end, past it, and the largest there is.
+    fn generated_count(state: &mut u64, lines: usize) -> Option<usize> {
+        match next_random(state) % 8 {
+            0 => None,
+            1 => Some(0),
+            2 => Some(1),
+            3 => Some(usize::MAX),
+            _ => Some((next_random(state) % (lines as u64 + 3)) as usize),
+        }
+    }
+
+    #[test]
+    fn a_streamed_read_answers_what_the_whole_file_read_did() {
+        let mut state = 0x5EED;
+        for case in 0..20_000 {
+            let pieces = (next_random(&mut state) % 60) as usize;
+            let bytes = generated_file(&mut state, pieces);
+            let lines = bytes.iter().filter(|&&b| b == b'\n').count() + 1;
+            let offset = generated_count(&mut state, lines);
+            let limit = generated_count(&mut state, lines);
+            let max_bytes = match next_random(&mut state) % 4 {
+                0 => TOOL_OUTPUT_MAX_BYTES,
+                _ => (next_random(&mut state) % 120) as usize,
+            };
+            assert_streams_like_the_whole_file(&bytes, offset, limit, max_bytes, case);
+        }
+    }
+
+    #[test]
+    fn a_streamed_read_of_a_file_past_the_cap_answers_what_the_whole_file_read_did() {
+        // Files far past the output cap — long lines, many lines — read at the
+        // cap the tool uses.
+        let mut state = 0xB16;
+        for case in 0..60 {
+            let pieces = 2_000 + (next_random(&mut state) % 30_000) as usize;
+            let bytes = generated_file(&mut state, pieces);
+            let lines = bytes.iter().filter(|&&b| b == b'\n').count() + 1;
+            let offset = generated_count(&mut state, lines);
+            let limit = generated_count(&mut state, lines);
+            assert_streams_like_the_whole_file(&bytes, offset, limit, TOOL_OUTPUT_MAX_BYTES, case);
+        }
+    }
+
+    #[test]
+    fn a_streamed_read_cuts_at_the_cap_where_the_whole_file_read_did() {
+        // Every cap around the length of the answer — the answer one byte
+        // short of it, at it and past it, a character straddling it.
+        let files: [&[u8]; 6] = [
+            b"one\ntwo\nthree\n",
+            b"one\r\ntwo\r\nthree",
+            "\u{65e5}\u{672c}\n\u{1F600}x\n\u{e9}".as_bytes(),
+            b"a\xff\r\nb\xe2\x82\r\n\xf0\x9f\r",
+            b"\n\n\n\n\n\n\n\n\n\n\n",
+            b"x\r",
+        ];
+        for (n, bytes) in files.into_iter().enumerate() {
+            for max_bytes in 0..48 {
+                for offset in [None, Some(2), Some(9)] {
+                    for limit in [None, Some(0), Some(1), Some(2), Some(10)] {
+                        assert_streams_like_the_whole_file(
+                            bytes, offset, limit, max_bytes, n as u64,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_streamed_read_strips_a_carriage_return_only_before_a_line_feed() {
+        // `str::lines`' rule: `\r\n` ends a line, a bare `\r` is text — even
+        // the one at the very end of the file.
+        let read = |bytes: &[u8]| {
+            read_numbered(
+                std::io::Cursor::new(bytes),
+                None,
+                None,
+                TOOL_OUTPUT_MAX_BYTES,
+            )
+            .expect("reads")
+            .expect("not empty")
+            .0
+        };
+        assert_eq!(read(b"a\r\nb\rc\r\n"), "1 a\n2 b\rc");
+        assert_eq!(read(b"a\r\nb\r"), "1 a\n2 b\r");
+        assert_eq!(read(b"\xe2\x82\r\n"), "1 \u{FFFD}");
+    }
+
+    #[test]
+    fn a_streamed_read_of_an_empty_file_says_it_is_empty() {
+        let read = |bytes: &[u8]| {
+            read_numbered(
+                std::io::Cursor::new(bytes),
+                None,
+                None,
+                TOOL_OUTPUT_MAX_BYTES,
+            )
+            .expect("reads")
+        };
+        assert_eq!(read(b""), None, "the executor says the file is empty");
+        assert_eq!(
+            read(b"\n"),
+            Some(("1 ".to_string(), false)),
+            "one empty line is not an empty file"
+        );
+    }
+
+    /// A file that never ends — a log still being written, a device — of
+    /// four-character lines, counting what was read of it.
+    struct Endless {
+        read: usize,
+    }
+
+    impl std::io::Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            for (i, byte) in buf.iter_mut().enumerate() {
+                *byte = if (self.read + i) % 5 == 4 {
+                    b'\n'
+                } else {
+                    b'x'
+                };
+            }
+            self.read += buf.len();
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn a_streamed_read_stops_once_its_window_is_read() {
+        let mut file = Endless { read: 0 };
+        let out = read_numbered(&mut file, Some(3), Some(2), TOOL_OUTPUT_MAX_BYTES)
+            .expect("reads")
+            .expect("not empty");
+        assert_eq!(out, ("3 xxxx\n4 xxxx".to_string(), false));
+        assert!(
+            file.read <= 1 << 20,
+            "read {} bytes of the file for a two-line window",
+            file.read
+        );
+        let (out, truncated) =
+            read_numbered(Endless { read: 0 }, None, None, TOOL_OUTPUT_MAX_BYTES)
+                .expect("reads")
+                .expect("not empty");
+        assert!(out.starts_with("   1 xxxx\n   2 xxxx\n"), "{out}");
+        assert!(!truncated, "2,000 short lines fit the cap");
+        assert_eq!(out.lines().count(), READ_DEFAULT_LIMIT);
+    }
+
+    #[test]
+    fn a_streamed_read_fails_with_the_files_error() {
+        struct Broken(bool);
+        impl std::io::Read for Broken {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::Error::other("a bad sector"));
+                }
+                buf[..4].copy_from_slice(b"a\nb\n");
+                Ok(4)
+            }
+        }
+        let err = read_numbered(Broken(false), None, None, TOOL_OUTPUT_MAX_BYTES)
+            .expect_err("the read fails");
+        assert_eq!(err.to_string(), "a bad sector");
     }
 
     #[test]
@@ -4472,7 +5117,7 @@ mod tests {
         // every word, and "the absolute path to the file to X" says it all.
         for spec in [read_spec(), write_spec(), edit_spec()] {
             let name = spec["function"]["name"].as_str().unwrap().to_string();
-            let desc = spec["function"]["parameters"]["properties"]["path"]["description"]
+            let desc = spec["function"]["parameters"]["properties"]["file_path"]["description"]
                 .as_str()
                 .unwrap();
             assert!(
@@ -4800,6 +5445,13 @@ mod tests {
             None
         );
         assert_eq!(call_description("write", r#"{"path":"game.py"}"#), None);
+        // A description that is no string, or arguments that are no object,
+        // describe nothing.
+        assert_eq!(
+            call_description("bash", r#"{"command":"x","description":5}"#),
+            None
+        );
+        assert_eq!(call_description("bash", "not json"), None);
     }
 
     #[test]

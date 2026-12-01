@@ -181,6 +181,11 @@ pub(crate) struct ModelSession {
     /// `/settings` change never leaves the loop pushing into a queue no
     /// backend is draining.
     steer: alter_zero::steer::SteerQueue,
+    /// Background compaction's slot (`docs/background-compaction.md`) —
+    /// re-attached on every rebuild like the steer queue, so a turn started
+    /// on the backend a `/model` switch built still compacts against the
+    /// session's one job.
+    compaction: alter_zero::compaction::CompactionSlot,
     permissions: Option<PermissionGate>,
     /// The `AskUserQuestion` gate — `None` in a headless run, where nobody
     /// could answer, so the tool is never offered (`docs/headless.md`).
@@ -270,6 +275,7 @@ impl ModelSession {
         registry: &BackgroundRegistry,
         agents: &AgentRegistry,
         steer: &alter_zero::steer::SteerQueue,
+        compaction: &alter_zero::compaction::CompactionSlot,
         permissions: Option<&PermissionGate>,
         ask: Option<&alter_zero::ask::AskGate>,
         tasks: &alter_zero::tasks::TaskRegistry,
@@ -312,6 +318,13 @@ impl ModelSession {
         }
         if let Some(base) = config::cline_api_base() {
             llm::cline::set_api_base(base);
+        }
+        // xAI's refresh tokens are single-use — every mint rotates one — and
+        // its sign-in talks to one auth host, overridable for the smoke
+        // suite's local stand-in (`docs/xai.md`).
+        llm::xai::set_store_path(env_file_path.clone());
+        if let Some(issuer) = config::xai_issuer() {
+            llm::xai::set_issuer(issuer);
         }
         // Google's refresh token can rotate too, and the Antigravity sign-in
         // reads three overrides: its OAuth host (the smoke suite's stub), the
@@ -502,6 +515,7 @@ impl ModelSession {
                 registry,
                 agents,
                 steer,
+                compaction,
                 permissions,
                 ask,
                 tasks,
@@ -552,9 +566,13 @@ impl ModelSession {
         // real backend is active but the saved settings don't say whether its
         // model reasons or sees images (an env-selected model, or the first run
         // since the upgrade that added the blob), fetch the provider's
-        // `/models` once in the background and read the record out of it.
+        // `/models` once in the background and read the record out of it. A
+        // ladder saved before its levels' descriptions were kept is asked
+        // about the same way, once (docs/effort.md).
         let probe = (real_backend
-            && (saved_thinking.is_none() || saved_vision.is_none() || saved_speed.is_none()))
+            && (llm::reasoning::probe_due(saved_thinking.as_ref())
+                || saved_vision.is_none()
+                || saved_speed.is_none()))
         .then(|| active_provider.as_deref().zip(env_model.as_deref()))
         .flatten()
         .map(|(p, m)| {
@@ -606,6 +624,7 @@ impl ModelSession {
             registry: registry.clone(),
             agents: agents.clone(),
             steer: steer.clone(),
+            compaction: compaction.clone(),
             permissions: permissions.cloned(),
             ask: ask.cloned(),
             round_budget: round_budget.cloned(),
@@ -944,6 +963,7 @@ impl ModelSession {
             &self.registry,
             &self.agents,
             &self.steer,
+            &self.compaction,
             self.permissions.as_ref(),
             self.ask.as_ref(),
             &self.tasks,
@@ -1399,21 +1419,23 @@ impl ModelSession {
         // What the record never learned, the probe finds out — the startup
         // rule (docs/reasoning.md, docs/tools.md, docs/fast-mode.md). It
         // replaces any probe still queued for the model this one supersedes.
-        self.probe = (thinking.is_none() || recorded.vision.is_none() || recorded.speed.is_none())
-            .then(|| {
-                let cfg = config::model_config_for(
-                    &self.providers,
-                    &self.env_file,
-                    &recorded.provider,
-                    &recorded.model,
-                    self.temperature,
-                    None,
-                    None,
-                    None,
-                    None,
-                );
-                (recorded.provider.clone(), cfg)
-            });
+        self.probe = (llm::reasoning::probe_due(thinking.as_ref())
+            || recorded.vision.is_none()
+            || recorded.speed.is_none())
+        .then(|| {
+            let cfg = config::model_config_for(
+                &self.providers,
+                &self.env_file,
+                &recorded.provider,
+                &recorded.model,
+                self.temperature,
+                None,
+                None,
+                None,
+                None,
+            );
+            (recorded.provider.clone(), cfg)
+        });
         self.probe_pending = self.probe.is_some();
         Restore::Restored(seed)
     }
@@ -1516,33 +1538,39 @@ impl ModelSession {
     /// `docs/tools.md`): read the active model's record, adopt its reasoning /
     /// vision / context, rebind the next turn's backend when that changes what
     /// a request looks like, and persist so later startups seed from the file
-    /// instead of probing. Returns the thinking state for `App`. A record for
-    /// a provider that is no longer active is ignored.
+    /// instead of probing. `known` is the thinking state the session holds
+    /// (`App::thinking`): the mode chosen in it outlives a fresh ladder that
+    /// still offers it (`llm::reasoning::after_probe`). Returns the thinking
+    /// state for `App`. A record for a provider that is no longer active is
+    /// ignored.
+    ///
+    /// A listing that **does not name the model** — an alias the provider
+    /// resolves, a model since delisted — says nothing about it, so what the
+    /// session already knows of its ladder, its sight, its window and its
+    /// tiers stands. The probe now also runs for a state that was known
+    /// (`docs/effort.md` *An older file learns them once*), and reading
+    /// "not listed" as "has none of these" would cost such a model its
+    /// Ctrl+T ladder and its context gauge.
     pub(crate) fn apply_probe(
         &mut self,
         provider: &str,
         models: &[ModelEntry],
+        known: Option<Thinking>,
     ) -> Option<Option<Thinking>> {
         if self.active_provider.as_deref() != Some(provider) {
             return None;
         }
         let entry = models.iter().find(|m| m.id == self.active_model);
-        let thinking = entry
-            .and_then(|entry| entry.reasoning.clone())
-            .map(|support| {
-                let mode = support.default_mode();
-                (support, mode)
-            });
-        let vision = entry.and_then(|entry| entry.vision);
-        let context = entry.and_then(|entry| entry.context);
+        let thinking =
+            llm::reasoning::after_probe(known, entry.map(|entry| entry.reasoning.clone()));
+        let vision = entry.map_or(self.active_vision, |entry| entry.vision);
+        let context = entry.map_or(self.active_context, |entry| entry.context);
         // The listed speed tiers, keeping the current /fast choice only when
         // the record still offers it (docs/fast-mode.md).
-        let speed = SpeedState::new(
-            entry
-                .map(|entry| entry.service_tiers.clone())
-                .unwrap_or_default(),
-            self.active_tier(),
-        );
+        let speed = match entry {
+            Some(entry) => SpeedState::new(entry.service_tiers.clone(), self.active_tier()),
+            None => self.active_speed.clone(),
+        };
         let tier = speed.as_ref().and_then(|s| s.tier.clone());
         // Rebind when something actually changes a request: a thinking mode to
         // ride it, a known-blind model whose attachments must degrade
@@ -1575,8 +1603,11 @@ impl ModelSession {
     }
 
     /// The one-off **tools-free** backend a `/compact` turn runs on (codex
-    /// sends the summarize request with no tools): the same persona +
-    /// environment prompt, no background-notice injection. See `docs/compact.md`.
+    /// sends the summarize request with no tools): the summarizer's **own**
+    /// system prompt (`context::COMPACT_SYSTEM_PROMPT`), never the agent's
+    /// persona, environment and scratchpad blocks, and no background-notice
+    /// injection. See `docs/compact.md` and `docs/background-compaction.md`
+    /// *What the summarizer reads*.
     ///
     /// `None` whenever the session itself isn't talking to a real model — the
     /// dummy, `ALTER_ZERO_DUMMY`, or the stalled test backend — and the caller
@@ -1610,7 +1641,7 @@ impl ModelSession {
                 let model = cfg.model.clone();
                 let mut backend = LlmBackend::configure(
                     cfg,
-                    self.system_prompt.clone(),
+                    Some(alter_zero::context::COMPACT_SYSTEM_PROMPT.to_string()),
                     /*tools_enabled=*/ false,
                 );
                 // The compact events (docs/hooks.md): PreCompact's context
@@ -1951,6 +1982,7 @@ fn session_backend(
     registry: &BackgroundRegistry,
     agents: &AgentRegistry,
     steer: &alter_zero::steer::SteerQueue,
+    compaction: &alter_zero::compaction::CompactionSlot,
     permissions: Option<&PermissionGate>,
     ask: Option<&alter_zero::ask::AskGate>,
     tasks: &alter_zero::tasks::TaskRegistry,
@@ -1984,6 +2016,10 @@ fn session_backend(
         // same one, so a message queued against the turn a `/model` switch
         // replaced still reaches its successor.
         .with_steer(steer.clone())
+        // Background compaction's slot (docs/background-compaction.md): the
+        // turn checks it at every round top — the main session's alone, a
+        // subagent's loop never sees it.
+        .with_compaction(compaction.clone())
         // The shared task list (docs/task-tools.md): enables the four task
         // tools — always attached; the checklist is the session's, so every
         // rebuild re-binds the same registry.
@@ -2385,11 +2421,13 @@ impl Session<'_> {
         }
     }
 
-    /// Ctrl+T advanced the thinking mode (the pure state already moved —
-    /// `docs/reasoning.md`). Rebind the *next* turn's backend so the mode rides
-    /// its request (the running turn streams on its own thread, untouched — the
-    /// `/model` pattern), persist the choice beside the model selection, and
-    /// confirm with a transient toast.
+    /// Ctrl+T advanced the thinking mode, or the `/effort` page confirmed one
+    /// (the pure state already moved — `docs/reasoning.md`, `docs/effort.md`).
+    /// Rebind the *next* turn's backend so the mode rides its request (the
+    /// running turn streams on its own thread, untouched — the `/model`
+    /// pattern), persist the choice beside the model selection, and confirm
+    /// with a transient toast, which repeats the provider's own line for the
+    /// level where the model's record gave one (`App::thinking_notice`).
     pub(crate) fn set_thinking(&mut self, mode: ThinkingMode) {
         self.models.rebind_thinking(mode);
         let thinking = self
@@ -2399,7 +2437,7 @@ impl Session<'_> {
             .map(|t| (t.support.clone(), t.mode));
         self.models.persist(thinking.as_ref());
         self.record_session_model(false);
-        self.toast(format!("Thinking: {}", mode.label()), ToastKind::Info);
+        self.toast(self.app.thinking_notice(mode), ToastKind::Info);
     }
 
     /// A tier's palette command toggled the speed tier (the pure state
@@ -2455,8 +2493,15 @@ impl Session<'_> {
         result: Result<Vec<ModelEntry>, String>,
     ) {
         self.models.settle_probe();
+        // What the session holds of the model's thinking: the mode chosen in
+        // it survives the fresh ladder (docs/effort.md).
+        let known = self
+            .app
+            .thinking
+            .as_ref()
+            .map(|t| (t.support.clone(), t.mode));
         if let Ok(entries) = result
-            && let Some(thinking) = self.models.apply_probe(provider, &entries)
+            && let Some(thinking) = self.models.apply_probe(provider, &entries, known)
         {
             self.app.set_thinking(thinking);
             // The listed speed tiers, for /fast (docs/fast-mode.md).

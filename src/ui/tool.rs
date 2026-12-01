@@ -100,27 +100,11 @@ pub(super) fn tool_header_lines(
     pulse: Option<Duration>,
     paths: &PathDisplay,
 ) -> Vec<Line<'static>> {
-    let name_style = Style::new()
-        .fg(tool_name_color())
-        .add_modifier(Modifier::BOLD);
-    let bullet = || {
-        bullet_span(
-            tool_status_color(tool.status),
-            running_blink(tool.status, pulse),
-        )
-    };
-    // An MCP header wears its server capitalized (`Deepwiki - ask_question
-    // (MCP)`) while the record keeps the configured spelling — the context
-    // replay inverts `tool.name`, so the capitalization lives only at this
-    // render seam (`docs/mcp.md`). The same string feeds the width math
-    // below: `to_uppercase` can widen a non-ASCII first char, and the
-    // painted row and the reserved indent must agree.
-    let display = if crate::mcp::is_mcp_display_name(&tool.name) {
-        crate::mcp::capitalize_display(&tool.name)
-    } else {
-        tool.name.clone()
-    };
-    let name = || Span::styled(display.clone(), name_style);
+    // The same string feeds the width math below: `to_uppercase` can widen a
+    // non-ASCII first char, and the painted row and the reserved indent must
+    // agree.
+    let display = header_display_name(tool);
+    let lead = || header_lead(tool, &display, pulse);
     // An MCP call stores its **raw arguments JSON** (what makes the record
     // replayable — `docs/mcp.md`); the header derives the pretty
     // `key: "value"` form at render time instead.
@@ -140,7 +124,7 @@ pub(super) fn tool_header_lines(
         shown_args(&tool.name, &tool.args, paths)
     };
     if args.is_empty() {
-        return vec![Line::from(vec![bullet(), name()])];
+        return vec![Line::from(lead())];
     }
     let args_style = Style::new()
         .fg(tool_args_color())
@@ -221,11 +205,9 @@ pub(super) fn tool_header_lines(
         .enumerate()
         .map(|(i, row)| {
             let mut spans = if i == 0 {
-                vec![
-                    bullet(),
-                    name(),
-                    Span::styled(TOOL_HEADER_OPEN.to_string(), args_style),
-                ]
+                let mut spans = lead();
+                spans.push(Span::styled(TOOL_HEADER_OPEN.to_string(), args_style));
+                spans
             } else {
                 vec![Span::raw(" ".repeat(indent_cols))]
             };
@@ -254,6 +236,69 @@ pub(super) fn tool_header_lines(
             Line::from(spans)
         })
         .collect()
+}
+
+/// The name a call's header shows. An MCP header wears its server
+/// capitalized (`Deepwiki - ask_question (MCP)`) while the record keeps the
+/// configured spelling — the context replay inverts `tool.name`, so the
+/// capitalization lives only at this render seam (`docs/mcp.md`).
+fn header_display_name(tool: &ToolCall) -> String {
+    if crate::mcp::is_mcp_display_name(&tool.name) {
+        crate::mcp::capitalize_display(&tool.name)
+    } else {
+        tool.name.clone()
+    }
+}
+
+/// What every header row opens with: the `●` in the call's status colour,
+/// blinking while it runs ([`bullet_span`]), then `display` — the header's
+/// name ([`header_display_name`]) — in bold.
+fn header_lead(tool: &ToolCall, display: &str, pulse: Option<Duration>) -> Vec<Span<'static>> {
+    let name_style = Style::new()
+        .fg(tool_name_color())
+        .add_modifier(Modifier::BOLD);
+    vec![
+        bullet_span(
+            tool_status_color(tool.status),
+            running_blink(tool.status, pulse),
+        ),
+        Span::styled(display.to_string(), name_style),
+    ]
+}
+
+/// The header of a call whose arguments have not yet said what the header
+/// names — a `write` still **waiting for its path**, since a model may write
+/// the `content` first (`docs/write-streaming.md` *Waiting for the path*):
+/// the lead of [`tool_header_lines`] and its own `(`/`)` around the dim
+/// `note`, which stands where the path will. One row, never wrapped: the
+/// note is a placeholder, and wrapping it would grow the header by a row
+/// only until the path arrives. A note too wide for what is left of the row
+/// beside `● {name}(` and `)` gives way to the bare [`TOOL_HEADER_ELLIPSIS`].
+pub(super) fn pending_header_line(
+    tool: &ToolCall,
+    note: &str,
+    width: u16,
+    pulse: Option<Duration>,
+) -> Line<'static> {
+    let display = header_display_name(tool);
+    let frame = Style::new()
+        .fg(tool_args_color())
+        .add_modifier(Modifier::BOLD);
+    let room = (width as usize).saturating_sub(
+        cols(TOOL_BULLET) + cols(&display) + cols(TOOL_HEADER_OPEN) + cols(TOOL_HEADER_CLOSE),
+    );
+    let note = if cols(note) <= room {
+        note
+    } else {
+        TOOL_HEADER_ELLIPSIS
+    };
+    let mut spans = header_lead(tool, &display, pulse);
+    spans.extend([
+        Span::styled(TOOL_HEADER_OPEN.to_string(), frame),
+        Span::styled(note.to_string(), Style::new().fg(tool_dim_color())),
+        Span::styled(TOOL_HEADER_CLOSE.to_string(), frame),
+    ]);
+    Line::from(spans)
 }
 
 /// The collapsed header's cut of a call's `args` — Claude Code's
@@ -299,21 +344,35 @@ pub(super) fn header_cut(args: &str) -> (std::borrow::Cow<'_, str>, bool) {
 /// the word wrap's ragged ends all spend columns), and that row held what the
 /// cut left of a token — `scripts/parallel_se…)` — in a cell whose output
 /// stops at four rows. The whole command is one Ctrl+O away.
-fn cap_header_rows(mut rows: Vec<String>, first: usize, rest: usize) -> Vec<String> {
+fn cap_header_rows(rows: Vec<String>, first: usize, rest: usize) -> Vec<String> {
     let spilled = rows.len() > 1 && rows[0].is_empty();
     let keep = TOOL_HEADER_MAX_ROWS + usize::from(spilled);
+    let width = if keep == 1 { first } else { rest };
+    cut_rows(rows, keep, width, TOOL_HEADER_CLOSE)
+}
+
+/// `rows` held to their first `keep` (one at least): past them, the last
+/// kept row — `width` columns wide — is cut back to make room for
+/// [`TOOL_HEADER_ELLIPSIS`] and `close`, and trimmed so the marker sits on
+/// its last word. Rows within `keep` come back untouched. The collapsed
+/// header's ceiling ([`cap_header_rows`], `close` its `)`) and the collapsed
+/// group's `⎿ $` row (`close` nothing, `docs/tool-groups.md` *What the row
+/// says*) both end this way.
+pub(super) fn cut_rows(
+    mut rows: Vec<String>,
+    keep: usize,
+    width: usize,
+    close: &str,
+) -> Vec<String> {
+    let keep = keep.max(1);
     if rows.len() <= keep {
         return rows;
     }
     rows.truncate(keep);
     let last = keep - 1;
-    let width = if last == 0 { first } else { rest };
-    let room = width.saturating_sub(cols(TOOL_HEADER_ELLIPSIS) + cols(TOOL_HEADER_CLOSE));
+    let room = width.saturating_sub(cols(TOOL_HEADER_ELLIPSIS) + cols(close));
     let kept = truncate_cols(&rows[last], room);
-    rows[last] = format!(
-        "{}{TOOL_HEADER_ELLIPSIS}{TOOL_HEADER_CLOSE}",
-        kept.trim_end()
-    );
+    rows[last] = format!("{}{TOOL_HEADER_ELLIPSIS}{close}", kept.trim_end());
     rows
 }
 
@@ -1166,8 +1225,16 @@ fn trailing_run_len(history: &[HistoryItem], batch: Option<u64>) -> usize {
 /// closing between two calls of the batch, a resize — must skip exactly these
 /// (`conversation_lines_live`), or it paints a `Called deepwiki` line the
 /// commit path is about to replace with the run's own.
+///
+/// Only with `verbose` (the `/settings` **Verbose output** row, and an agent
+/// session view's cell per call): in the default view every MCP call that ran
+/// is a member of the open collapsed group, which holds it instead, so no run
+/// is ever held here (`docs/tool-groups.md` *MCP calls*).
 #[must_use]
-pub fn held_run_len(history: &[HistoryItem], queue: &VecDeque<ToolCall>) -> usize {
+pub fn held_run_len(history: &[HistoryItem], queue: &VecDeque<ToolCall>, verbose: bool) -> usize {
+    if !verbose {
+        return 0;
+    }
     let Some(HistoryItem::Tool(last)) = history.last() else {
         return 0;
     };
@@ -1185,27 +1252,35 @@ pub fn held_run_len(history: &[HistoryItem], queue: &VecDeque<ToolCall>) -> usiz
 /// The scrollback lines a **just-resolved** tool call commits — the last item
 /// of `history`, with `queue` holding what is left of its batch.
 ///
-/// Normally that is simply its own collapsed cell. But an MCP call inside a
-/// parallel batch **holds** its line (`None`) while the next call of the same
-/// batch is about to run, so the run commits *once*, as the aggregated
-/// `Called deepwiki 2 times (ctrl+o to expand)` line — the very line the
-/// repaint builds from the same history ([`conversation_lines`]), so
-/// scrollback and a resize can never disagree. Whatever ends the run — its
-/// last call, or a failure/rejection in the middle of it — flushes the held
-/// cells with it. See `docs/mcp.md`.
+/// Normally that is simply its own collapsed cell. But with `verbose` (the
+/// `/settings` **Verbose output** row, and an agent session view's cell per
+/// call) an MCP call inside a parallel batch **holds** its line (`None`)
+/// while the next call of the same batch is about to run, so the run commits
+/// *once*, as the aggregated `Called deepwiki 2 times (ctrl+o to expand)`
+/// line — the very line the repaint builds from the same history
+/// ([`conversation_lines`]), so scrollback and a resize can never disagree.
+/// Whatever ends the run — its last call, or a failure/rejection in the
+/// middle of it — flushes the held cells with it. See `docs/mcp.md`.
+///
+/// The default view has no such run: every MCP call that ran is the open
+/// collapsed group's, held by it and committed in its line, so a call that
+/// reaches here — one that is no member, refused or cut by Esc — commits its
+/// own cell alone, never flushing again the calls the group's line holds
+/// (`docs/tool-groups.md` *MCP calls*).
 #[must_use]
 pub fn tool_commit_lines(
     history: &[HistoryItem],
     queue: &VecDeque<ToolCall>,
     width: u16,
     paths: &PathDisplay,
+    verbose: bool,
 ) -> Option<Vec<Line<'static>>> {
     let HistoryItem::Tool(last) = history.last()? else {
         return None;
     };
     // Still mid-run: the next call of this batch is about to start, and it
     // will render with this one.
-    if held_run_len(history, queue) > 0 {
+    if held_run_len(history, queue, verbose) > 0 {
         return None;
     }
     // The run this call ends: the cells **held** before it plus this call
@@ -1218,7 +1293,7 @@ pub fn tool_commit_lines(
     // (a mixed batch keeps per-cell rendering): it committed its own
     // `Called {server}` line at its own ToolEnd, and counting it into this
     // flush printed it twice — the reported duplicate.
-    let before = if crate::mcp::display_server(&last.name).is_some() {
+    let before = if verbose && crate::mcp::display_server(&last.name).is_some() {
         trailing_run_len(&history[..history.len() - 1], last.batch)
     } else {
         0
@@ -1257,17 +1332,20 @@ pub fn tool_commit_lines(
 /// the one call that just resolved — would find nothing to commit.
 ///
 /// Each record commits exactly as its own resolution would have, through
-/// [`tool_commit_lines`] on the history up to it: the first flushes a
-/// parallel MCP run it was holding (`docs/mcp.md`), and a blank row
-/// separates the cells — the rows a rebuild paints from the same history
-/// ([`conversation_lines`]). Nothing is left in the queue to hold for, so
-/// nothing is held back. Empty when `count` is zero.
+/// [`tool_commit_lines`] on the history up to it with the same `verbose`:
+/// the first flushes a parallel MCP run it was holding under **Verbose
+/// output** (`docs/mcp.md`) — the default view holds none, the calls that
+/// ran being the closed group's — and a blank row separates the cells — the
+/// rows a rebuild paints from the same history ([`conversation_lines`]).
+/// Nothing is left in the queue to hold for, so nothing is held back. Empty
+/// when `count` is zero.
 #[must_use]
 pub fn resolved_tools_commit_lines(
     history: &[HistoryItem],
     count: usize,
     width: u16,
     paths: &PathDisplay,
+    verbose: bool,
 ) -> Vec<Line<'static>> {
     let mut ends: Vec<usize> = history
         .iter()
@@ -1280,7 +1358,9 @@ pub fn resolved_tools_commit_lines(
     ends.reverse();
     let mut lines = Vec::new();
     for end in ends {
-        let Some(cell) = tool_commit_lines(&history[..end], &VecDeque::new(), width, paths) else {
+        let Some(cell) =
+            tool_commit_lines(&history[..end], &VecDeque::new(), width, paths, verbose)
+        else {
             continue;
         };
         if cell.is_empty() {
@@ -1337,19 +1417,20 @@ fn mcp_calling_header(
 /// resolved are read back off the history, so a running batch's label doesn't
 /// count itself down. `None` when the queue is empty or holds anything that
 /// isn't an MCP call — a mixed batch keeps the ordinary per-cell rendering.
+///
+/// This is the **Verbose output** view's cell, `None` in the default view:
+/// there the batch's calls are members of the open collapsed group, whose
+/// cell speaks for them (`docs/tool-groups.md` *MCP calls*).
 pub(super) fn mcp_batch_lines(
     app: &App,
     pulse: Option<Duration>,
     width: u16,
 ) -> Option<Vec<Line<'static>>> {
     let queue = app.tool_queue();
-    if queue.is_empty() {
+    if !app.settings().verbose || queue.is_empty() {
         return None;
     }
-    let mut servers: Vec<&str> = queue
-        .iter()
-        .map(|tool| crate::mcp::display_server(&tool.name))
-        .collect::<Option<_>>()?;
+    let mut servers = queued_servers(queue)?;
     // The batch's already-resolved calls, in call order, ahead of the queued
     // ones: the trailing history cells stamped with this batch's id.
     if let Some(batch) = queue.front().and_then(|tool| tool.batch) {
@@ -1372,6 +1453,35 @@ pub(super) fn mcp_batch_lines(
         &crate::mcp::batch_label(&servers),
         ToolStatus::Running,
         pulse,
+        width,
+    )])
+}
+
+/// The servers of the queued calls, in call order — `None` when any of them
+/// is no MCP call.
+fn queued_servers(queue: &VecDeque<ToolCall>) -> Option<Vec<&str>> {
+    queue
+        .iter()
+        .map(|tool| crate::mcp::display_server(&tool.name))
+        .collect()
+}
+
+/// The calls still queued, when every one is an MCP call, as one cell at rest
+/// — `● Calling Deepwiki 2 times… (ctrl+o to expand)` — which the default
+/// view's permission prompt shows under the open collapsed group: the batch is
+/// one act, as [`mcp_batch_lines`] has it, but the group already counts the
+/// batch's calls that ran, so this counts only the queue
+/// (`docs/tool-groups.md` *MCP calls*). `None` when the queue is empty or
+/// holds anything that isn't an MCP call.
+pub(super) fn mcp_queue_lines(
+    queue: &VecDeque<ToolCall>,
+    width: u16,
+) -> Option<Vec<Line<'static>>> {
+    let servers = queued_servers(queue).filter(|servers| !servers.is_empty())?;
+    Some(vec![mcp_calling_header(
+        &crate::mcp::batch_label(&servers),
+        ToolStatus::Running,
+        None,
         width,
     )])
 }

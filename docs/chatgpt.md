@@ -140,14 +140,17 @@ the sign-in had just done.
 
 Login and both rotating providers share `EnvFile::update` (the rotations
 through its conditional twin `EnvFile::update_if`): its read, update
-and atomic replacement are serialized within the process. A private temporary
-file prevents partially written credentials and concurrent writes losing other
-provider keys. Read errors are propagated rather than treating an unreadable
-store as an empty one. A store that is a symlink — kept in a dotfiles
+and atomic replacement are serialized within the process and, by a lock file
+beside the store (`docs/llm.md`), across every process sharing it. A private
+temporary file prevents partially written credentials and concurrent writes
+losing other provider keys. Read errors are propagated rather than treating an
+unreadable store as an empty one. A store that is a symlink — kept in a dotfiles
 checkout, say — is written through to the file it names, so the link
 survives the replacement. Refresh persistence remains best-effort.
-These locks coordinate threads in one process; they do not coordinate two
-separate running applications sharing the same rotating credential.
+These locks coordinate the writes; they do not coordinate two separate
+running applications refreshing the same rotating credential, which xAI's
+sign-in does with a lock of its own (`docs/xai.md` *Two sessions, one
+sign-in*).
 
 The disk write is only half of it. The live `ModelConfig` carries the token the
 session *started* with and nothing reloads it mid-run, so once that token is
@@ -535,7 +538,7 @@ already share, so no other provider's list is touched:
 | name | `display_name` | the picker's label |
 | context | `context_window` × `effective_context_window_percent` (the field is absent live, so the 95% default is what applies) | the footer gauge, auto-compact |
 | vision | `input_modalities` contains `image` | `docs/tools.md`'s image degradation |
-| reasoning | `supported_reasoning_levels` + `default_reasoning_level` | the Ctrl+T cycle |
+| reasoning | `supported_reasoning_levels` (`[{effort, description}]`) + `default_reasoning_level` | the Ctrl+T cycle and the `/effort` slider, which shows each level's `description` and starts a fresh pick at the default (`docs/effort.md`) |
 | speed tiers | `service_tiers` (`[{id, name, description}]`, the `priority` one being codex's fast mode) | a command per tier — `/fast`, `/ultrafast` (`docs/fast-mode.md`) |
 
 The envelope is `{"models": […]}`, not `{"data": […]}` — one extra field on
@@ -549,6 +552,9 @@ the nominal one.
 `supported_reasoning_levels` names the **exact** rungs a model takes, so
 Ctrl+T offers what the API will accept — including `ultra`, a rung above
 `max` that no other provider names and that `ReasoningEffort` gained for this.
+It is also the one listing that says what a level is **for**: each entry's
+`description` is kept beside the ladder, shown under the `/effort` slider
+and repeated by the toast that confirms a level (`docs/effort.md`).
 A record marked `visibility: "none"` is withheld; `"hide"` only means "not a
 headline model" and stays selectable.
 

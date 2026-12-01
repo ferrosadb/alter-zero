@@ -45,7 +45,7 @@ fn image_read(path: &str, px: (u32, u32)) -> HistoryItem {
         truncated: false,
         context_output: None,
         approval_note: None,
-        arguments: Some(format!("{{\"path\":\"{path}\"}}")),
+        arguments: Some(format!("{{\"file_path\":\"{path}\"}}")),
         batch: None,
         call_id: None,
         position: None,
@@ -87,6 +87,43 @@ fn a_generated_image_draws_the_file_its_fact_line_names() {
         vec![("/g/s/1.png".to_string(), (1536, 1024))]
     );
     assert_eq!(item_image_paths(&item), vec!["/g/s/1.png".to_string()]);
+    assert!(!marked_rows(&image_block_lines(&item, 100)).is_empty());
+    restore();
+}
+
+#[test]
+fn an_image_the_older_model_made_says_so_on_its_cell() {
+    // The fallback's dim row (docs/imagegen.md *The model*): the cell's last
+    // row, inline and in Ctrl+O, the picture still drawn under it.
+    let _guard = drawing(120);
+    let mut tool = match generated("/g/s/1.png", (1536, 1024)) {
+        HistoryItem::Tool(tool) => tool,
+        _ => unreachable!(),
+    };
+    tool.add_note("Made with gpt-image-2 (Images 2.6 not available)");
+    let row = |lines: Vec<Line<'static>>| {
+        lines
+            .last()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .unwrap_or_default()
+    };
+    let paths = crate::app::PathDisplay::VERBATIM;
+    for last in [
+        row(tool_lines(&tool, 100, &paths)),
+        row(crate::ui::tool::tool_full_lines(&tool, 100, &paths)),
+    ] {
+        assert!(last.contains("⎿"), "{last:?}");
+        assert!(
+            last.ends_with("Made with gpt-image-2 (Images 2.6 not available)"),
+            "{last:?}"
+        );
+    }
+    let item = HistoryItem::Tool(tool);
     assert!(!marked_rows(&image_block_lines(&item, 100)).is_empty());
     restore();
 }
@@ -216,10 +253,17 @@ fn the_path_comes_from_the_models_verbatim_arguments() {
         _ => unreachable!(),
     };
     tool.args = "…truncated…".to_string();
-    let item = HistoryItem::Tool(tool);
+    let item = HistoryItem::Tool(tool.clone());
     assert_eq!(
         item_images(&item),
         vec![("/tmp/real.png".to_string(), (64, 64))]
+    );
+    // A call recorded under the parameter's old name, `path`, still finds
+    // its file (docs/tools.md).
+    tool.arguments = Some(r#"{"path":"/tmp/old.png"}"#.to_string());
+    assert_eq!(
+        item_images(&HistoryItem::Tool(tool)),
+        vec![("/tmp/old.png".to_string(), (64, 64))]
     );
     restore();
 }

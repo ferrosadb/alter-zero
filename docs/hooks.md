@@ -414,7 +414,10 @@ existing could express them:
   by `context_messages` as the user-role message the model actually read,
   and round-tripped through the rollout so a `/resume` keeps it. Context
   wire text uses Claude Code's exact shape — the
-  `<system-reminder>`-wrapped `{event} hook additional context: …`. The
+  `<system-reminder>`-wrapped `{event} hook additional context: …` — and
+  that wrapper is what a compaction goes by: the summarizer is never sent a
+  reminder, so the compaction keeps the note itself, word for word, beside
+  the user's messages (`docs/background-compaction.md` *The marker*). The
   agent loop's own continuation prompts ride it too — the note an empty or
   cut-off reply is answered with, under `Empty reply` / `Reply cut off`
   (`docs/unfinished-replies.md`) — because a continuation needs exactly what
@@ -735,7 +738,7 @@ command, and lint after a file change:
         "hooks": [
           {
             "type": "command",
-            "command": "path=$(jq -r '.tool_input.path'); case \"$path\" in *.rs) cargo fmt -- \"$path\" >/dev/null 2>&1;; esac",
+            "command": "path=$(jq -r '.tool_input.file_path'); case \"$path\" in *.rs) cargo fmt -- \"$path\" >/dev/null 2>&1;; esac",
             "timeout": 60
           }
         ]

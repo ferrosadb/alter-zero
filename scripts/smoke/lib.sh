@@ -113,6 +113,10 @@ smoke_sanitize_env() {
 	# refresh token turns on the `imagegen` tool and its built-in skill for
 	# every phase (docs/imagegen.md); Phase 168 signs in against its own stub.
 	unset CHATGPT_CODEX_REFRESH_TOKEN OPENAI_CHATGPT_REFRESH_TOKEN
+	# …and a developer's xAI Grok sign-in (docs/xai.md), whose refresh token
+	# would mark that subscription configured and send every /model open to
+	# xAI; Phase 174 signs in against its own stub.
+	unset XAI_GROK_REFRESH_TOKEN
 	# Run from inside a herdr pane (docs/herdr.md), every phase's app would
 	# report its turns to the developer's real herdr — the pane the suite was
 	# started from flickering through a hundred agents' states. The herdr
@@ -122,9 +126,15 @@ smoke_sanitize_env() {
 	# wholesale (crossterm memoizes it and emits no SGR at all).
 	unset NO_COLOR
 	# The clipboard phases are written headless ON PURPOSE: with a display the
-	# native arboard path wins, the OSC 52 fallback they read back never fires,
-	# and the suite overwrites the developer's real clipboard on its way past.
+	# native arboard path takes the copy too, and the suite overwrites the
+	# developer's real clipboard on its way past.
 	unset DISPLAY WAYLAND_DISPLAY XAUTHORITY
+	# A copy is also routed on these (docs/copy.md): an SSH login sends it to
+	# the terminal beside the native clipboard, and GNU screen frames the
+	# escape for itself. The phases that play either set them on their own
+	# launches (28, 169), so a suite run from an SSH login or inside screen
+	# copies the way a run from a desktop does.
+	unset SSH_CONNECTION SSH_CLIENT SSH_TTY STY
 	# Telemetry (docs/telemetry.md) is opt-out and pings a real collector once
 	# a day per config home — off for the suite, both exported (the tmux
 	# server inherits it) and spelled out in every launch string.
@@ -148,11 +158,12 @@ smoke_sanitize_env() {
 	# exported (a phase's own launch string inherits it) and spelled out in
 	# every launch string; Phase 64 unsets it to cover the default.
 	export ALTER_ZERO_PERMISSION_MODE=manual
-	# Reads, searches and listings fold into one collapsed line unless
-	# Verbose output is on (docs/tool-groups.md) — and the suite's phases
-	# assert on the per-call cells (`● Read(about.py)`, a numbered peek, a
-	# `● Bash(ls …)` tail). On for the suite, exported and spelled out in
-	# every launch string; Phase 146 turns it off for its own launches.
+	# Reads, searches, listings, shell commands and MCP calls fold into one
+	# collapsed line unless Verbose output is on (docs/tool-groups.md) — and
+	# the suite's phases assert on the per-call cells (`● Read(about.py)`, a
+	# numbered peek, a `● Bash(ls …)` tail). On for the suite, exported and
+	# spelled out in every launch string; Phases 146, 147, 177 and 178 turn it
+	# off for their own launches.
 	export ALTER_ZERO_VERBOSE=1
 	# A session opens on a random status verb (docs/status-indicator.md *The
 	# verb catalog*), and the phases tell a launch's turns apart by theirs

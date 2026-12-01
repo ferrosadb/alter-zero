@@ -90,7 +90,7 @@ pub fn render_live(area: Rect, buf: &mut Buffer, app: &App) {
 /// (`docs/thinking-stream.md`) — after the agent/tool branches (what is
 /// genuinely executing is what the user waits on) and before the reply's,
 /// which cannot be streaming while the model is still thinking; an open
-/// read/search group's cell outranks it, so a thought between two reads opens
+/// collapsed group's cell outranks it, so a thought between two reads opens
 /// no block at all (`docs/tool-groups.md` *Thoughts*).
 /// Empty when there is nothing to preview (the pre-stream pause / idle).
 ///
@@ -152,10 +152,10 @@ pub(super) fn preview_lines(
 /// - a `write` the model is still generating, its file streaming into the
 ///   cell (docs/write-streaming.md) — before any batch exists, so it never
 ///   meets the queue above, and after the backend closed any thinking phase,
-///   so it never meets the block below; under the open read/search group,
+///   so it never meets the block below; under the open collapsed group,
 ///   which a scratchpad write streams into instead of a cell of its own
 ///   (docs/tool-groups.md *Scratchpad edits*);
-/// - the open read/search group's cell, alone: between rounds — the reads
+/// - the open collapsed group's cell, alone: between rounds — the reads
 ///   resolved, the model writing its next call — it stays up, its bullet
 ///   still blinking, and it holds the slot through a thought too, which
 ///   opens no block while the group is up (docs/tool-groups.md *Thoughts*);
@@ -326,16 +326,18 @@ pub(super) fn preview_tool_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     // The round's live agent group leads the strip — its blue tree cell over
     // any ordinary tool cells of a mixed round (docs/agent-tool.md).
     lines.extend(live_agent_group_lines(app, width));
-    // A batch whose calls are ALL MCP collapses to one aggregated
-    // `● Calling {servers} {n} times…` cell (`docs/mcp.md`); a mixed batch
-    // keeps the ordinary per-cell strip below. `preview_rows` sizes from this
-    // same walk, so the count and the paint agree.
+    // Under Verbose output a batch whose calls are ALL MCP collapses to one
+    // aggregated `● Calling {servers} {n} times…` cell (`docs/mcp.md`); a
+    // mixed batch keeps the ordinary per-cell strip below. In the default view
+    // the calls are the open group's, whose cell below counts them and names
+    // each on its row (docs/tool-groups.md *MCP calls*). `preview_rows` sizes
+    // from this same walk, so the count and the paint agree.
     if lines.is_empty()
         && let Some(batch) = super::tool::mcp_batch_lines(app, Some(pulse), width)
     {
         return batch;
     }
-    // The open collapsed group (docs/tool-groups.md): the reads it holds and
+    // The open collapsed group (docs/tool-groups.md): the members it holds and
     // the ones leading the queue are one live cell; the queue's other calls
     // keep cells of their own below it.
     let group = super::tool_group::live_group_lines(app, width, Some(pulse), true);
@@ -349,7 +351,7 @@ pub(super) fn preview_tool_lines(app: &App, width: u16) -> Vec<Line<'static>> {
             lines.push(Line::default());
         }
         lines.extend(group);
-        // A long search can go to the background like any command — its
+        // A long command can go to the background like any other — its
         // cell is the group's, so the hint hangs off the group's.
         if let Some(front) = app.tool_queue().front().filter(|_| grouped > 0)
             && front.status == ToolStatus::Running
@@ -479,9 +481,11 @@ pub(super) fn strip_lines(
         // in if the status somehow went while `has_status` said otherwise,
         // so the count still matches `strip_rows`' STATUS_ROWS.
         let line = if let Some(run) = app.viewed_agent() {
+            // `Compacting…` while its run waits for its summary at its
+            // ceiling (docs/background-compaction.md *Subagents*).
             Some(styled_status_line(
                 &agent_view_status(run),
-                None,
+                run.live_verb(),
                 app.spinner(),
                 width,
             ))
@@ -489,7 +493,7 @@ pub(super) fn strip_lines(
             // While some task is in progress the spinner wears its
             // activeForm instead of the turn's verb (docs/task-tools.md).
             app.status()
-                .map(|status| styled_status_line(status, app.task_verb(), app.spinner(), width))
+                .map(|status| styled_status_line(status, app.live_verb(), app.spinner(), width))
         };
         lines.push(line.unwrap_or_default());
         // The rows hanging off the status line, in `hang_rows`' sum: the
@@ -499,6 +503,9 @@ pub(super) fn strip_lines(
         // no wait, the tip, once the turn has run a few seconds
         // (docs/tips.md).
         lines.extend(super::offline::status_offline_lines(app, width));
+        // …then the background compaction's row, while a summary of the
+        // conversation is written or held (docs/background-compaction.md).
+        lines.extend(super::compaction_row::status_compaction_lines(app, width));
         lines.extend(tasks);
         lines.extend(super::tips::status_tip_lines(app, width));
         lines.push(Line::default()); // STATUS_GAP_ROWS
@@ -646,16 +653,17 @@ pub(super) fn strip_flow_key(app: &App) -> u64 {
     if app.viewed_agent().is_none() {
         app.tool_group_range().hash(&mut hasher);
     }
-    // A previewed call is signed on what its cell is *of* — its path, and
-    // whether it shows the tail it follows while streaming or the head it
-    // settles on — never on its rows: a streamed line re-signs nothing,
-    // while the flip, which replaces every row, does
+    // A previewed call is signed on what its cell is *of* — its path or the
+    // note waiting for one, and whether it shows the tail it follows while
+    // streaming or the head it settles on — never on its rows: a streamed
+    // line re-signs nothing, while the flip, which replaces every row, does
     // (docs/write-streaming.md).
     let drafts = app
         .viewed_agent()
         .map_or_else(|| app.tool_drafts(), |run| run.drafts());
     for draft in drafts.previews() {
         draft.path().hash(&mut hasher);
+        draft.path_pending().hash(&mut hasher);
         draft.finished().hash(&mut hasher);
     }
     hasher.finish()
@@ -877,6 +885,17 @@ pub fn render_live_with_preview(
         let [strip, body] = view_split(area, super::export_view::export_menu_rows(app, area.width));
         render_strip_above(strip, buf, app, stream_preview);
         super::export_view::render_export_picker(body, buf, app);
+        return;
+    }
+    // …and the `/effort` slider, whose page is built for the rows it is
+    // given. See `docs/effort.md`.
+    if app.effort_picker.is_some() {
+        let [strip, body] = view_split(
+            area,
+            super::effort_view::effort_menu_rows(app, area.width, area.height),
+        );
+        render_strip_above(strip, buf, app, stream_preview);
+        super::effort_view::render_effort_picker(body, buf, app);
         return;
     }
     // …and the read-only `/context` page, its sibling too. See

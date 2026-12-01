@@ -119,8 +119,8 @@ raw JSON it was made with (`ToolCall::arguments`, carried on
 `reconstruct_arguments` returns it whenever it parses as an object.
 
 That used to be a *reconstruction* from the summary — `{"command": …}` for
-`bash`, `{"path": …}` for the file tools — which is lossy in a way that
-mattered: a `write` replayed as `write({"path": "a.py"})`, the model watching
+`bash`, `{"file_path": …}` for the file tools — which is lossy in a way that
+mattered: a `write` replayed as `write({"file_path": "a.py"})`, the model watching
 itself create a file with no content, while the whole content rode the tool
 **result** as a numbered body re-uploaded every turn. Recording the arguments
 makes the replay lossless (a `write`'s `content`, an `edit`'s two strings and
@@ -280,7 +280,7 @@ context window, one entry per message the request carries:
 
  ASSISTANT  #3 · ≈25 tokens · 1 tool call                       (green chip)
   ⎿  Let me look at the file.
-     → read({"path":"src/main.rs"})  call_1      (the arrow and name purple,
+     → read({"file_path":"src/main.rs"})  call_1 (the arrow and name purple,
                                                   bold; the call's id dim)
 
  TOOL  #4 · read · call_1 · ≈310 tokens   (purple chip — names the call it answers)
@@ -406,6 +406,17 @@ instructions, a `/model` switch swapping the prompt). A scroll key or a status t
 the rows); a streamed chunk doesn't invalidate it at all (the window shows
 finished items only). No incremental prefix is needed — unlike the
 transcript, the window only changes at item boundaries, never per chunk.
+
+The built page is kept **compact** — the Ctrl+O transcript's own store
+(`ui::cached_lines`): one text slab, interned styles and a few bytes a span
+— and each row goes into it as it is wrapped (`EntryRows`), so a message of
+ten thousand rows is never held as ten thousand owned rows on its way in. A
+draw expands only the window it paints (`DebugBody::window`), its text
+borrowed from the page. The stale page is dropped before a rebuild, so a
+rebuild under an open view never holds two. Held as owned `Line`s, a short
+row of command output cost some 230 bytes for its six bytes of text, and
+opening Ctrl+D over a long working session grew the process by 40 MB
+(`docs/memory.md`, *The Ctrl+D window*; `tests/context_view_memory.rs`).
 
 The headers' token estimates put every text through the estimator, which on
 a long conversation is the most expensive part of a build — so the cache

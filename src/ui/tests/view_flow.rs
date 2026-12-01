@@ -510,7 +510,7 @@ fn the_managers_list_page_signs_its_rows_like_every_other_menu() {
 /// A turn with a `bash` call streaming its output — the strip content the
 /// user reported losing on a short terminal (`docs/strip-flow.md`).
 fn streaming_bash_app() -> App {
-    let mut app = App::new();
+    let mut app = verbose_app();
     app.begin_stream();
     app.start_tool("Bash", "ping google.com -c 100 -4", None);
     for i in 1..=20 {
@@ -655,7 +655,7 @@ fn streaming_write_app(lines: usize, closed: bool) -> App {
     app.push_tool_call_fragment(&crate::stream::ToolCallFragment {
         index: 0,
         name: "write".to_string(),
-        arguments: format!(r#"{{"path":"a.py","content":{content}"#),
+        arguments: format!(r#"{{"file_path":"a.py","content":{content}"#),
     });
     app
 }

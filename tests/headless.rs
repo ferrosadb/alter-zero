@@ -482,8 +482,19 @@ fn serve(mut stream: TcpStream, log: &Mutex<Vec<String>>) {
             r#"{"object":"list","data":[{"id":"stub-model"}]}"#.to_string(),
         )
     } else {
-        log.lock().expect("the log").push(body.clone());
-        ("text/event-stream", chat_reply(&body))
+        let (dropped, grown) = {
+            let mut log = log.lock().expect("the log");
+            log.push(body.clone());
+            (dropped_deltas(&body, &log), grow_reply(&body, &log))
+        };
+        if let Some(deltas) = dropped {
+            drop_mid_reply(&mut stream, deltas);
+            return;
+        }
+        (
+            "text/event-stream",
+            grown.unwrap_or_else(|| chat_reply(&body)),
+        )
     };
     let response = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
@@ -493,17 +504,192 @@ fn serve(mut stream: TcpStream, log: &Mutex<Vec<String>>) {
     let _ = stream.flush();
 }
 
+/// What the stand-in streams of a request's reply before it drops it
+/// ([`drop_mid_reply`]), or `None` to answer it whole. It drops the first
+/// sending of two requests and answers each when it is sent again: a
+/// [`DROP`] prompt's ([`dropped_attempt`]) and the continuation of a
+/// [`CUT_SUMMARY`] summary ([`SUMMARY_DRAFT`]). `log` holds every chat
+/// request so far, this one included.
+fn dropped_deltas(body: &str, log: &[String]) -> Option<Vec<serde_json::Value>> {
+    let first = |is: fn(&str) -> bool| is(body) && log.iter().filter(|chat| is(chat)).count() == 1;
+    if first(|chat| chat.contains(DROP)) {
+        Some(dropped_attempt())
+    } else if first(continues_a_cut_summary) {
+        Some(vec![serde_json::json!({"content": SUMMARY_DRAFT})])
+    } else {
+        None
+    }
+}
+
+/// A reply the stand-in drops: a chunked stream carrying `deltas` — then
+/// the connection closes with no terminating chunk, so the body read fails
+/// the way a reset or timed-out connection's does.
+fn drop_mid_reply(stream: &mut TcpStream, deltas: Vec<serde_json::Value>) {
+    let mut response = String::from(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+    );
+    for delta in deltas {
+        let data = format!(
+            "data: {}\n\n",
+            serde_json::json!({"choices": [{"index": 0, "delta": delta}]})
+        );
+        response.push_str(&format!("{:x}\r\n{data}\r\n", data.len()));
+    }
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Whether a chat request is the continuation of a [`CUT_SUMMARY`]
+/// summary: a summarization (it offers no tools) whose last message is the
+/// note asking for the rest of a reply the output cap cut off.
+fn continues_a_cut_summary(body: &str) -> bool {
+    if !body.contains(CUT_SUMMARY) {
+        return false;
+    }
+    let request: serde_json::Value = serde_json::from_str(body).expect("a JSON request");
+    let offers_tools = request["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty());
+    let last = request["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .map(|message| match &message["content"] {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect(),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+    !offers_tools && last == alter_zero::llm::agent::CUT_OFF_NOTE
+}
+
+/// What a prompt says to make the stand-in's model keep reading: each round
+/// of the turn calls `bash` for [`GROW_WORDS`] words of output, until its
+/// request carries the summary ([`STAND_IN_SUMMARY`]) — or [`GROW_ROUNDS`]
+/// rounds have run, the bound on a conversation never compacted — and then
+/// answers `Done.` (docs/background-compaction.md).
+const GROW: &str = "HEADLESS_GROW";
+const GROW_ROUNDS: usize = 30;
+const GROW_WORDS: usize = 5_000;
+/// What the stand-in answers every summary request with.
+const STAND_IN_SUMMARY: &str = "The user ran a command.";
+
+/// Whether a user message of a logged chat request says `needle` — what a
+/// conversation was asked, as opposed to an `agent` call's arguments that
+/// quote it.
+fn user_says(body: &str, needle: &str) -> bool {
+    let request: serde_json::Value = serde_json::from_str(body).expect("a JSON request");
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "user")
+        .any(|message| match &message["content"] {
+            serde_json::Value::String(text) => text.contains(needle),
+            serde_json::Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .any(|text| text.contains(needle)),
+            _ => false,
+        })
+}
+
+/// The stand-in model's round in a [`GROW`] conversation, or `None` for any
+/// other request. The rounds are counted over every request the stand-in
+/// saw, since a compaction takes the earlier ones out of the request. A
+/// conversation is a `GROW` one when its user said so — the lead whose
+/// [`DELEGATE_GROW`] launched such an agent only quotes it in the call.
+fn grow_reply(body: &str, log: &[String]) -> Option<String> {
+    if !user_says(body, GROW) || !offers_tools(body) {
+        return None;
+    }
+    let round = log
+        .iter()
+        .filter(|chat| user_says(chat, GROW) && offers_tools(chat))
+        .count();
+    let frames = if round <= GROW_ROUNDS && !body.contains(STAND_IN_SUMMARY) {
+        let command = format!("echo round {round}; printf 'grow %.0s' $(seq 1 {GROW_WORDS})");
+        vec![
+            serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "id": format!("call_{round}"), "type": "function",
+                "function": {
+                    "name": "bash",
+                    "arguments": serde_json::json!({"command": command}).to_string(),
+                },
+            }]}}]}),
+            serde_json::json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        ]
+    } else {
+        vec![
+            serde_json::json!({"choices": [{"delta": {"content": "Done."}}]}),
+            serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ]
+    };
+    let mut sse: String = frames
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect();
+    sse.push_str("data: [DONE]\n\n");
+    Some(sse)
+}
+
 /// What a prompt says to make the stand-in delegate, or start a command
 /// that outlives the run — words no notice the app writes can contain.
 /// Beside `DELEGATE`, `STALL` gives the subagent a task the stand-in never
 /// answers in time: an agent that never finishes.
 const DELEGATE: &str = "HEADLESS_DELEGATE";
+/// What a prompt says to make the stand-in delegate a [`GROW`] task: a
+/// subagent that reads its way past its own start line.
+const DELEGATE_GROW: &str = "HEADLESS_DELEGATE_GROW";
 const OUTLIVE: &str = "HEADLESS_OUTLIVE";
 const STALL: &str = "HEADLESS_STALL";
 /// What a prompt says to make the stand-in run a command that fails, and
 /// report usage on every reply of that conversation — what the rollout's
 /// `tool` and `usage` lines record (docs/rollout-records.md).
 const RECORD: &str = "HEADLESS_RECORD";
+/// What a prompt says to make the stand-in's first reply die under it:
+/// [`dropped_attempt`] is streamed, then the connection closes mid-body
+/// ([`drop_mid_reply`]). The request sent again is answered whole with
+/// [`RETRIED_REPLY`] (docs/offline.md *A connection lost mid-reply*).
+const DROP: &str = "HEADLESS_DROP";
+
+/// What the stand-in's first reply to a [`DROP`] prompt streams before its
+/// connection dies, one delta each: a thought, a finished line, a second
+/// thought and the start of another line. With the thinking display on, the
+/// second thought finalises the line before it into the history, so by the
+/// time it fails the attempt has recorded a reply and two thoughts, and the
+/// retry withdraws all of them. Every piece says `draft one`, which nothing
+/// else the stand-in or the app writes does ([`has_dropped_text`]).
+fn dropped_attempt() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"role": "assistant", "reasoning_content": "Pondering draft one."}),
+        serde_json::json!({"content": "Draft one: the parser reads tokens.\n"}),
+        serde_json::json!({"reasoning_content": "Reconsidering draft one."}),
+        serde_json::json!({"content": "Draft one: and then"}),
+    ]
+}
+
+/// Whether `text` carries anything of [`dropped_attempt`].
+fn has_dropped_text(text: &str) -> bool {
+    text.to_lowercase().contains("draft one")
+}
+
+/// The whole reply the retried request streams.
+const RETRIED_REPLY: &str = "Second attempt: the whole reply streams once.";
+/// What a conversation says to make its summary stop at the output cap:
+/// the summarization answers [`SUMMARY_HEAD`] with a `length` finish, and
+/// the continuation request that follows (docs/unfinished-replies.md) is
+/// dropped once, after [`SUMMARY_DRAFT`], then answered with
+/// [`SUMMARY_TAIL`].
+const CUT_SUMMARY: &str = "HEADLESS_CUT_SUMMARY";
+/// The summary's first round, cut off at the output cap.
+const SUMMARY_HEAD: &str = "The user ran a command that failed. ";
+/// What the continuation's dropped attempt streamed.
+const SUMMARY_DRAFT: &str = "It exited wi";
+/// The continuation that got through.
+const SUMMARY_TAIL: &str = "It exited with code 3.";
 
 /// The stand-in model's turn. After a tool result it answers `Done.`; to a
 /// user message it makes one call, chosen by what the message says:
@@ -535,10 +721,36 @@ fn chat_reply(body: &str) -> String {
     let offers_tools = request["tools"]
         .as_array()
         .is_some_and(|tools| !tools.is_empty());
-    let frames = if !offers_tools {
+    let frames = if continues_a_cut_summary(body) {
         vec![
-            serde_json::json!({"choices": [{"delta": {"content": "The user ran a command."}}]}),
+            serde_json::json!({"choices": [{"delta": {"content": SUMMARY_TAIL}}]}),
             serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ]
+    } else if !offers_tools && body.contains(CUT_SUMMARY) {
+        // The summary's first round stops at the output cap.
+        vec![
+            serde_json::json!({"choices": [{"delta": {"content": SUMMARY_HEAD}}]}),
+            serde_json::json!({"choices": [{"delta": {}, "finish_reason": "length"}]}),
+        ]
+    } else if !offers_tools {
+        vec![
+            serde_json::json!({"choices": [{"delta": {"content": STAND_IN_SUMMARY}}]}),
+            serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ]
+    } else if said.contains(GENERATED_NOTE)
+        && body.contains(EDIT_NEWEST)
+        && body.matches(GENERATED_NOTE).count() == 1
+    {
+        // The picture just made, edited by count: the newest image the
+        // conversation holds (docs/imagegen.md).
+        vec![
+            serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "id": "call_2", "type": "function",
+                "function": {"name": "imagegen", "arguments": serde_json::json!(
+                    {"prompt": "add a hat", "num_last_images_to_include": 1}
+                ).to_string()},
+            }]}}]}),
+            serde_json::json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
         ]
     } else if last["role"] == "tool" || said.contains(GENERATED_NOTE) {
         // A round that ends on a generated picture's attachment ends on a
@@ -547,11 +759,31 @@ fn chat_reply(body: &str) -> String {
             serde_json::json!({"choices": [{"delta": {"content": "Done."}}]}),
             serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
         ]
+    } else if said.contains(DROP) {
+        // The request sent again after the dropped reply: answered whole.
+        vec![
+            serde_json::json!({"choices": [{"delta": {"content": RETRIED_REPLY}}]}),
+            serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ]
     } else if said.contains(DRAW) {
         call("imagegen", serde_json::json!({"prompt": "a fox mascot"}))
+    } else if said.contains(DELEGATE) && said.contains(AGENT_DRAWS) {
+        // The drawing handed to a subagent, waited for: it draws, then edits
+        // its own picture by count.
+        call(
+            "agent",
+            serde_json::json!({
+                "description": "Draw a fox",
+                "prompt": format!("{DRAW} {EDIT_NEWEST} draw a fox, then give it a hat"),
+                "subagent_type": "general-purpose",
+                "run_in_background": false,
+            }),
+        )
     } else if said.contains(DELEGATE) {
         let task = if said.contains(STALL) {
             format!("{STALL} make the marker")
+        } else if said.contains(DELEGATE_GROW) {
+            format!("{GROW} read the logs")
         } else if said.contains(RECORD) {
             // A recorded conversation's subagent is recorded too.
             format!("{RECORD} make the marker")
@@ -759,6 +991,370 @@ fn the_system_prompt_tells_the_model_it_runs_headless() {
     assert!(out.status.success(), "{}", stderr(&out));
     let chats = stand_in.chat_requests();
     assert!(chats[0].contains("## Headless"), "{}", chats[0]);
+}
+
+// ===== a connection lost mid-reply (docs/offline.md) =====
+
+/// A reply whose connection dies under it is sent again, and the run
+/// reports the reply the retry streamed — never the dropped attempt's draft
+/// glued to it — in every format, quiet or logged, and in the rollout a
+/// `--continue` reads back (docs/headless.md *Output*: nothing is printed
+/// that the session later takes back). The attempt has recorded a reply and
+/// two thoughts by the time it fails ([`dropped_attempt`]), so the
+/// `stream-json` runs also prove that its items wait for the settled history.
+#[test]
+fn a_reply_whose_connection_drops_reports_only_what_the_retry_streamed() {
+    for format in ["text", "json", "stream-json"] {
+        for verbose in [false, true] {
+            let run = format!("{format}{}", if verbose { " --verbose" } else { "" });
+            let world = World::new("dropped");
+            let stand_in = StandIn::start();
+            let prompt = format!("{DROP} explain the parser");
+            let mut args = vec!["-p", "--output-format", format, prompt.as_str()];
+            if verbose {
+                args.insert(1, "--verbose");
+            }
+            let mut command = world.command(&args);
+            stand_in.configure(&world, &mut command);
+            // The thinking display on: a thought that leaked would be an
+            // item of its own.
+            let out = command
+                .env("ALTER_ZERO_SHOW_THINKING", "1")
+                .stdin(Stdio::null())
+                .output()
+                .expect("the binary runs");
+            assert!(out.status.success(), "{run}: {}", stderr(&out));
+            assert_eq!(stand_in.chat_requests().len(), 2, "{run}: sent again once");
+            let (printed, log) = (stdout(&out), stderr(&out));
+            assert!(!has_dropped_text(&printed), "{run}: {printed}");
+            assert!(!has_dropped_text(&log), "{run}: {log}");
+            // A retry that worked needs nothing from anyone: the step log's
+            // news, and quiet otherwise.
+            if verbose {
+                assert!(log.contains("retrying (1/3)"), "{run}: {log}");
+            } else {
+                assert_eq!(log, "", "{run}");
+            }
+            if format == "text" {
+                assert_eq!(printed, format!("{RETRIED_REPLY}\n"), "{run}");
+            } else {
+                let events = events(&out);
+                let result = events.last().expect("a result");
+                assert_eq!(result["subtype"], "success", "{run}: {result}");
+                assert_eq!(result["is_error"], false, "{run}: {result}");
+                assert_eq!(result["result"], RETRIED_REPLY, "{run}: {result}");
+                if format == "stream-json" {
+                    let items: Vec<&serde_json::Value> = events
+                        .iter()
+                        .filter(|event| event["type"] == "item.completed")
+                        .map(|event| &event["item"])
+                        .collect();
+                    let kinds: Vec<&str> = items
+                        .iter()
+                        .filter_map(|item| item["type"].as_str())
+                        .collect();
+                    assert_eq!(kinds, ["user_message", "agent_message"], "{run}: {items:?}");
+                    assert_eq!(items[1]["text"], RETRIED_REPLY, "{run}");
+                }
+            }
+            let recorded: String = rollout(&world)
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect();
+            assert!(!has_dropped_text(&recorded), "{run}: {recorded}");
+            assert_eq!(
+                recorded.matches(RETRIED_REPLY).count(),
+                1,
+                "{run}: {recorded}"
+            );
+        }
+    }
+}
+
+/// A summary the output cap cut off goes on in another round
+/// (docs/unfinished-replies.md). A connection lost in that round takes back
+/// what its own attempt streamed and nothing the round before it wrote, so
+/// every compaction keeps the whole summary — the one a turn makes as it runs
+/// and the one a `-c` run starts before its prompt
+/// (docs/background-compaction.md).
+#[test]
+fn a_retry_in_a_summarys_second_round_keeps_its_first() {
+    let world = World::new("cut-summary");
+    let stand_in = StandIn::start();
+    let run = |args: &[&str]| {
+        let mut command = world.command(args);
+        stand_in.configure(&world, &mut command);
+        command
+            .env("ALTER_ZERO_CONTEXT_WINDOW", "2000")
+            .stdin(Stdio::null())
+            .output()
+            .expect("the binary runs")
+    };
+    let first = run(&[
+        "-p",
+        "--permission-mode",
+        "master",
+        &format!("{RECORD} {CUT_SUMMARY} run it"),
+    ]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let second = run(&[
+        "-p",
+        "-c",
+        "--permission-mode",
+        "master",
+        &format!("{RECORD} again"),
+    ]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    let lines = rollout(&world);
+    let summaries: Vec<&str> = lines
+        .iter()
+        .filter(|line| line["type"] == "compaction")
+        .map(|line| line["payload"]["summary"].as_str().expect("a summary"))
+        .collect();
+    assert!(
+        !summaries.is_empty(),
+        "the conversation compacted: {lines:#?}"
+    );
+    // One continuation per summary, and the first of them dropped and sent
+    // again.
+    let continuations = stand_in
+        .chat_requests()
+        .iter()
+        .filter(|chat| continues_a_cut_summary(chat))
+        .count();
+    assert_eq!(
+        continuations,
+        summaries.len() + 1,
+        "the continuation was dropped, then sent again"
+    );
+    for summary in summaries {
+        assert_eq!(summary, format!("{SUMMARY_HEAD}{SUMMARY_TAIL}"));
+    }
+}
+
+/// Whether a logged chat request offers the model any tools — a summary
+/// request never does.
+fn offers_tools(body: &str) -> bool {
+    let request: serde_json::Value = serde_json::from_str(body).expect("a JSON request");
+    request["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty())
+}
+
+/// A chat request's messages as the wire carried them, minus the cache
+/// breakpoints a request marks on whichever messages are newest.
+fn wire_messages(body: &str) -> Vec<serde_json::Value> {
+    fn strip(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.remove("cache_control");
+                map.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut request: serde_json::Value = serde_json::from_str(body).expect("a JSON request");
+    strip(&mut request);
+    request["messages"].as_array().cloned().unwrap_or_default()
+}
+
+/// A turn that reads its way past the start line gets a summary written
+/// beside it and swapped in at a round top, the rounds since the summary
+/// started kept as they were and no round waiting on it — and the next turn
+/// opens on the very request the swap built, the marker's derivation
+/// rebuilding it message for message (docs/background-compaction.md).
+#[test]
+fn a_long_turn_is_compacted_in_the_background_as_it_runs() {
+    let world = World::new("background-compaction");
+    let stand_in = StandIn::start();
+    let run = |args: &[&str]| {
+        let mut command = world.command(args);
+        stand_in.configure(&world, &mut command);
+        command
+            .env("ALTER_ZERO_CONTEXT_WINDOW", "60000")
+            .stdin(Stdio::null())
+            .output()
+            .expect("the binary runs")
+    };
+    let first = run(&[
+        "-p",
+        "--permission-mode",
+        "master",
+        &format!("{GROW} read the logs"),
+    ]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(stdout(&first).contains("Done."), "{}", stdout(&first));
+    let chats = stand_in.chat_requests();
+    let shape: Vec<&str> = chats
+        .iter()
+        .map(
+            |chat| match (offers_tools(chat), chat.contains(STAND_IN_SUMMARY)) {
+                (false, _) => "summary",
+                (true, false) => "round",
+                (true, true) => "swapped",
+            },
+        )
+        .collect();
+    // One summary, written while the rounds went on: rounds ran after it was
+    // asked for and before it was swapped in, and the first request that
+    // carries it is the one that ended the turn.
+    let summary = shape
+        .iter()
+        .position(|kind| *kind == "summary")
+        .unwrap_or_else(|| panic!("no summary was written: {shape:?}"));
+    assert_eq!(
+        shape.iter().filter(|kind| **kind == "summary").count(),
+        1,
+        "{shape:?}"
+    );
+    assert_eq!(shape.last(), Some(&"swapped"), "{shape:?}");
+    assert!(
+        shape[summary..].contains(&"round"),
+        "the agent went on while it was written: {shape:?}"
+    );
+    let turns: Vec<&String> = chats.iter().filter(|chat| offers_tools(chat)).collect();
+    let last = wire_messages(turns.last().expect("a swapped request"));
+    assert_eq!(last[0]["role"], "system");
+    assert!(
+        last.iter()
+            .any(|message| message["content"].to_string().contains(STAND_IN_SUMMARY)),
+        "{last:#?}"
+    );
+    let bridge = last
+        .iter()
+        .position(|message| message["content"].to_string().contains(STAND_IN_SUMMARY))
+        .expect("the summary bridge");
+    assert!(
+        last[bridge..]
+            .iter()
+            .any(|message| message["role"] == "tool"),
+        "the rounds since the summary started stay: {last:#?}"
+    );
+    let records = rollout(&world);
+    let marker = records
+        .iter()
+        .find(|record| record["type"] == "compaction")
+        .unwrap_or_else(|| panic!("no compaction recorded: {records:#?}"));
+    assert_eq!(marker["payload"]["background"], true, "{marker}");
+    assert!(
+        marker["payload"]["kept"]
+            .as_u64()
+            .is_some_and(|kept| kept > 0),
+        "{marker}"
+    );
+    // The next turn re-sends what the swap built, then the reply and the new
+    // message.
+    let second = run(&["-p", "-c", "--permission-mode", "master", "and now?"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    let chats = stand_in.chat_requests();
+    let next = chats[shape.len()..]
+        .iter()
+        .find(|chat| offers_tools(chat))
+        .expect("the next turn's request");
+    let next = wire_messages(next);
+    assert!(next.len() > last.len(), "{next:#?}");
+    // The system prompt names this process's scratchpad, so it is the one
+    // message that differs between two runs whatever compaction does.
+    let excerpt =
+        |value: &serde_json::Value| value.to_string().chars().take(600).collect::<String>();
+    for (index, (was, now)) in last.iter().zip(&next).enumerate().skip(1) {
+        assert!(
+            was == now,
+            "message {index} differs:\n{}\n---\n{}",
+            excerpt(was),
+            excerpt(now)
+        );
+    }
+    assert_eq!(next[last.len()]["role"], "assistant");
+}
+
+/// A subagent that reads its way past its start line gets a summary of its
+/// own list written beside it and spliced in at its ceiling, the rounds
+/// since the summary started kept as they were — and finishes, its answer
+/// reaching the lead (docs/background-compaction.md *Subagents*).
+#[test]
+fn a_subagent_that_outgrows_its_window_compacts_and_finishes() {
+    let world = World::new("agent-compaction");
+    let stand_in = StandIn::start();
+    let mut command = world.command(&[
+        "-p",
+        "--permission-mode",
+        "master",
+        "--output-format",
+        "stream-json",
+        &format!("{DELEGATE_GROW} port it"),
+    ]);
+    stand_in.configure(&world, &mut command);
+    let out = command
+        .env("ALTER_ZERO_CONTEXT_WINDOW", "60000")
+        .stdin(Stdio::null())
+        .output()
+        .expect("the binary runs");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let chats = stand_in.chat_requests();
+    let agent: Vec<&String> = chats.iter().filter(|chat| user_says(chat, GROW)).collect();
+    let shape: Vec<&str> = agent
+        .iter()
+        .map(
+            |chat| match (offers_tools(chat), chat.contains(STAND_IN_SUMMARY)) {
+                (false, _) => "summary",
+                (true, false) => "round",
+                (true, true) => "swapped",
+            },
+        )
+        .collect();
+    let summary = shape
+        .iter()
+        .position(|kind| *kind == "summary")
+        .unwrap_or_else(|| panic!("the agent wrote no summary: {shape:?}"));
+    assert_eq!(
+        shape.iter().filter(|kind| **kind == "summary").count(),
+        1,
+        "{shape:?}"
+    );
+    assert!(
+        shape[summary..].contains(&"round"),
+        "the agent went on while it was written: {shape:?}"
+    );
+    assert_eq!(shape.last(), Some(&"swapped"), "{shape:?}");
+    // The summarizer read the agent's conversation alone.
+    let written = agent[summary];
+    assert_eq!(
+        system_text(written).trim(),
+        alter_zero::context::COMPACT_SYSTEM_PROMPT.trim()
+    );
+    assert!(!written.contains("system-reminder"), "{written}");
+    // The swapped request: the agent's own system prompt, its task, the
+    // bridge, then the rounds since the summary started, verbatim.
+    let last = wire_messages(agent.last().expect("the swapped request"));
+    assert_eq!(last[0]["role"], "system");
+    assert_ne!(
+        system_text(agent.last().expect("swapped")).trim(),
+        alter_zero::context::COMPACT_SYSTEM_PROMPT.trim(),
+        "the agent's own system prompt, not the summarizer's"
+    );
+    let bridge = last
+        .iter()
+        .position(|message| message["content"].to_string().contains(STAND_IN_SUMMARY))
+        .expect("the summary bridge");
+    assert!(
+        last[..bridge]
+            .iter()
+            .any(|message| message["role"] == "user"
+                && message["content"].to_string().contains(GROW)),
+        "the task is kept ahead of the bridge: {last:#?}"
+    );
+    assert!(
+        last[bridge..]
+            .iter()
+            .any(|message| message["role"] == "tool"),
+        "the rounds since the summary started stay: {last:#?}"
+    );
+    // The lead heard the agent's answer and answered on it.
+    let events = events(&out);
+    let result = events.last().expect("a result");
+    assert_eq!(result["subtype"], "success", "{events:?}");
 }
 
 // ===== the system prompt flags (docs/system-prompt.md) =====
@@ -1247,9 +1843,12 @@ fn a_subagents_requests_are_recorded_under_its_id() {
 
 #[test]
 fn a_compactions_request_is_recorded_as_one() {
-    // A conversation continued past its window compacts before the prompt
-    // goes out; that summarization's usage line says so and sits right
-    // ahead of the compaction it made (docs/rollout-records.md).
+    // A conversation past its window compacts — the turn as it runs, and a
+    // `-c` run's summary started before its prompt. Each summary's request
+    // leaves one usage line that says so, where it finished: ahead of the
+    // compaction it made and after the one before, though not always right
+    // ahead of it, the turn going on while it is written
+    // (docs/rollout-records.md, docs/background-compaction.md).
     let world = World::new("compact-usage");
     let stand_in = StandIn::start();
     let run = |args: &[&str]| {
@@ -1277,18 +1876,38 @@ fn a_compactions_request_is_recorded_as_one() {
     ]);
     assert!(second.status.success(), "{}", stderr(&second));
     let lines = rollout(&world);
-    let compaction = lines
-        .iter()
-        .position(|line| line["type"] == "compaction")
-        .unwrap_or_else(|| panic!("the conversation compacted: {lines:#?}"));
-    assert_eq!(lines[compaction - 1]["type"], "usage", "{lines:#?}");
-    assert_eq!(lines[compaction - 1]["payload"]["compact"], true);
-    // Every other request is the conversation's own, untagged.
-    let tagged = lines
-        .iter()
-        .filter(|line| line["type"] == "usage" && line["payload"].get("compact").is_some())
-        .count();
-    assert_eq!(tagged, 1, "{lines:#?}");
+    let positions = |wanted: fn(&serde_json::Value) -> bool| -> Vec<usize> {
+        lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| wanted(line))
+            .map(|(at, _)| at)
+            .collect()
+    };
+    let compactions = positions(|line| line["type"] == "compaction");
+    assert!(
+        !compactions.is_empty(),
+        "the conversation compacted: {lines:#?}"
+    );
+    let tagged = positions(|line| line["type"] == "usage" && line["payload"]["compact"] == true);
+    // Every other request is the conversation's own, untagged: the tag is
+    // only ever written as `true`, and only on a summary's request.
+    let stray_tags = positions(|line| {
+        line["type"] == "usage"
+            && line["payload"]
+                .get("compact")
+                .is_some_and(|compact| compact != true)
+    });
+    assert!(stray_tags.is_empty(), "{lines:#?}");
+    assert_eq!(tagged.len(), compactions.len(), "{lines:#?}");
+    for (index, &compaction) in compactions.iter().enumerate() {
+        let after = index.checked_sub(1).map_or(0, |before| compactions[before]);
+        let its_request = tagged
+            .iter()
+            .filter(|&&line| line > after && line < compaction)
+            .count();
+        assert_eq!(its_request, 1, "compaction {index}: {lines:#?}");
+    }
 }
 
 #[test]
@@ -1320,6 +1939,15 @@ fn the_rollout_says_why_a_call_never_ran() {
 /// What a prompt says to make the stand-in model draw.
 const DRAW: &str = "HEADLESS_DRAW";
 
+/// What a prompt says, beside [`DRAW`], to make the stand-in model edit the
+/// picture it drew, naming it by count (`num_last_images_to_include`).
+const EDIT_NEWEST: &str = "HEADLESS_EDIT_NEWEST";
+
+/// What a prompt says, beside [`DELEGATE`], to make the stand-in model hand
+/// the drawing to a foreground subagent, which draws and then edits its
+/// picture by count, the way [`DRAW`] and [`EDIT_NEWEST`] make the lead.
+const AGENT_DRAWS: &str = "HEADLESS_AGENT_DRAWS";
+
 /// What the note a generated picture rides under says, which tells the
 /// stand-in model its round is over.
 const GENERATED_NOTE: &str = "from the imagegen tool call above";
@@ -1343,6 +1971,17 @@ struct ChatGpt {
 
 impl ChatGpt {
     fn start() -> Self {
+        Self::serve(false)
+    }
+
+    /// A backend that does not take Images 2.6 yet: a request naming
+    /// `gpt-image-2.6-sunburst` is refused by name, the way the Images API
+    /// refuses a model it does not know.
+    fn without_images_2_6() -> Self {
+        Self::serve(true)
+    }
+
+    fn serve(refuses_images_2_6: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
         let base = format!("http://{}", listener.local_addr().expect("an address"));
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -1353,14 +1992,20 @@ impl ChatGpt {
                 let Some((head, body)) = read_request(&mut stream) else {
                     continue;
                 };
+                let mut status = "200 OK";
                 let reply = if head.starts_with("POST /oauth/token ") {
                     format!(r#"{{"access_token":"{CHATGPT_ACCESS}","expires_in":3600}}"#)
+                } else if refuses_images_2_6 && body.contains(r#""model":"gpt-image-2.6-sunburst""#)
+                {
+                    status = "400 Bad Request";
+                    r#"{"error":{"message":"The model gpt-image-2.6-sunburst does not exist.","type":"invalid_request_error","param":"model"}}"#
+                        .to_string()
                 } else {
                     format!(r#"{{"created":1,"data":[{{"b64_json":"{PIXEL_PNG}"}}]}}"#)
                 };
                 log.lock().expect("the log").push((head, body));
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
                     reply.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
@@ -1387,6 +2032,25 @@ fn draw_run(world: &World, chat: &StandIn, chatgpt: &ChatGpt, signed_in: bool) -
 
 /// [`draw_run`]'s command, for a run that adds to its environment.
 fn draw_command(world: &World, chat: &StandIn, chatgpt: &ChatGpt, signed_in: bool) -> Command {
+    imagegen_command(
+        world,
+        chat,
+        chatgpt,
+        signed_in,
+        &format!("{DRAW} draw a fox"),
+    )
+}
+
+/// A headless run of `prompt` on the stand-in chat provider, with the ChatGPT
+/// provider pointed at `chatgpt` — and, when `signed_in`, a ChatGPT sign-in
+/// stored for it.
+fn imagegen_command(
+    world: &World,
+    chat: &StandIn,
+    chatgpt: &ChatGpt,
+    signed_in: bool,
+    prompt: &str,
+) -> Command {
     let file = world.dir("providers.toml");
     std::fs::write(
         &file,
@@ -1400,8 +2064,7 @@ fn draw_command(world: &World, chat: &StandIn, chatgpt: &ChatGpt, signed_in: boo
         ),
     )
     .expect("the providers file");
-    let prompt = format!("{DRAW} draw a fox");
-    let mut command = world.command(&["-p", &prompt]);
+    let mut command = world.command(&["-p", prompt]);
     command
         .env("ALTER_ZERO_PROVIDERS_FILE", file)
         .env("ALTER_ZERO_PROVIDER", "stub")
@@ -1465,7 +2128,7 @@ fn a_chatgpt_sign_in_lets_another_providers_model_draw() {
         "{:?}",
         offered_tools(&chats[0])
     );
-    // The sign-in was minted, and the picture asked for as Codex asks.
+    // The sign-in was minted, and the picture asked for of Images 2.6.
     let requests = chatgpt.requests();
     assert_eq!(requests.len(), 2, "{requests:?}");
     let (head, body) = &requests[0];
@@ -1491,7 +2154,7 @@ fn a_chatgpt_sign_in_lets_another_providers_model_draw() {
     assert_eq!(
         sent,
         serde_json::json!({"prompt": "a fox mascot", "background": "opaque",
-            "model": "gpt-image-2", "quality": "auto", "size": "auto"})
+            "model": "gpt-image-2.6-sunburst", "quality": "auto", "size": "auto"})
     );
     // The picture landed in the session's generated-images folder…
     let pictures = generated_pictures(&world);
@@ -1549,6 +2212,196 @@ fn without_a_chatgpt_sign_in_no_model_is_offered_imagegen() {
     );
     assert!(chatgpt.requests().is_empty(), "{:?}", chatgpt.requests());
     assert!(generated_pictures(&world).is_empty());
+}
+
+#[test]
+fn the_newest_picture_in_the_conversation_is_edited_by_count() {
+    // `num_last_images_to_include` takes the newest images the request the
+    // model wrote its call against carried, as the conversation's own
+    // copies: here the picture it had just drawn (docs/imagegen.md).
+    let world = World::new("edit-newest");
+    let chat = StandIn::start();
+    let chatgpt = ChatGpt::start();
+    let out = imagegen_command(
+        &world,
+        &chat,
+        &chatgpt,
+        true,
+        &format!("{DRAW} {EDIT_NEWEST} draw a fox, then give it a hat"),
+    )
+    .stdin(Stdio::null())
+    .output()
+    .expect("the binary runs");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let chats = chat.chat_requests();
+    assert_eq!(chats.len(), 3, "draw, edit, done: {chats:?}");
+    // What the model saw of the first picture: its attachment, closing the
+    // request it answered with the edit.
+    let second: serde_json::Value = serde_json::from_str(&chats[1]).expect("a JSON request");
+    let seen = second["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|attachment| attachment["content"][1]["image_url"]["url"].as_str())
+        .expect("the first picture's attachment")
+        .to_string();
+    let images: Vec<(String, String)> = chatgpt
+        .requests()
+        .into_iter()
+        .filter(|(head, _)| head.contains("/images/"))
+        .collect();
+    assert_eq!(images.len(), 2, "{images:?}");
+    assert!(
+        images[0]
+            .0
+            .starts_with("POST /backend-api/codex/images/generations "),
+        "{}",
+        images[0].0
+    );
+    let (head, body) = &images[1];
+    assert!(
+        head.starts_with("POST /backend-api/codex/images/edits "),
+        "{head}"
+    );
+    let sent: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+    assert_eq!(sent["prompt"], "add a hat");
+    assert_eq!(sent["images"], serde_json::json!([{"image_url": seen}]));
+    assert_eq!(generated_pictures(&world).len(), 2);
+}
+
+#[test]
+fn a_subagent_edits_the_newest_picture_of_its_own_conversation_by_count() {
+    // A subagent counts the images of its own conversation, the request it
+    // wrote its call against, never the lead's, which holds none here
+    // (docs/imagegen.md).
+    let world = World::new("agent-edit-newest");
+    let chat = StandIn::start();
+    let chatgpt = ChatGpt::start();
+    let out = imagegen_command(
+        &world,
+        &chat,
+        &chatgpt,
+        true,
+        &format!("{DELEGATE} {AGENT_DRAWS} have an agent draw a fox, then give it a hat"),
+    )
+    .stdin(Stdio::null())
+    .output()
+    .expect("the binary runs");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "Done.", "{}", stderr(&out));
+    let chats = chat.chat_requests();
+    assert_eq!(
+        chats.len(),
+        5,
+        "the launch, the agent's draw, edit and done, the answer: {chats:?}"
+    );
+    // What the agent saw of its picture: the attachment closing the request
+    // it answered with the edit.
+    let seen = chats
+        .iter()
+        .filter(|body| body.matches(GENERATED_NOTE).count() == 1)
+        .find_map(|body| {
+            let request: serde_json::Value = serde_json::from_str(body).ok()?;
+            request["messages"].as_array()?.last()?["content"][1]["image_url"]["url"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .expect("the agent's request carrying its picture");
+    let images: Vec<(String, String)> = chatgpt
+        .requests()
+        .into_iter()
+        .filter(|(head, _)| head.contains("/images/"))
+        .collect();
+    assert_eq!(images.len(), 2, "{images:?}");
+    let (head, body) = &images[1];
+    assert!(
+        head.starts_with("POST /backend-api/codex/images/edits "),
+        "{head}"
+    );
+    let sent: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+    assert_eq!(sent["prompt"], "add a hat");
+    assert_eq!(sent["images"], serde_json::json!([{"image_url": seen}]));
+    assert_eq!(generated_pictures(&world).len(), 2);
+}
+
+#[test]
+fn a_backend_without_images_2_6_still_draws_with_the_older_model() {
+    // A refusal of the model by name is answered at once, nothing made or
+    // billed, so the same request goes once more with gpt-image-2 and the
+    // model is told which model made the picture (docs/imagegen.md).
+    let world = World::new("fallback");
+    let chat = StandIn::start();
+    let chatgpt = ChatGpt::without_images_2_6();
+    let out = draw_run(&world, &chat, &chatgpt, true);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let requests = chatgpt.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "the mint, the refusal, the image: {requests:?}"
+    );
+    let models: Vec<serde_json::Value> = requests[1..]
+        .iter()
+        .map(|(_, body)| {
+            serde_json::from_str::<serde_json::Value>(body).expect("JSON")["model"].clone()
+        })
+        .collect();
+    assert_eq!(models, ["gpt-image-2.6-sunburst", "gpt-image-2"]);
+    assert_eq!(generated_pictures(&world).len(), 1);
+    let chats = chat.chat_requests();
+    let second: serde_json::Value = serde_json::from_str(&chats[1]).expect("a JSON request");
+    let result = second["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .and_then(|message| message["content"].as_str())
+        .expect("the tool result")
+        .to_string();
+    assert!(result.starts_with("Generated image (PNG, 2x2"), "{result}");
+    assert!(
+        result.contains("This image was made with gpt-image-2"),
+        "{result}"
+    );
+}
+
+#[test]
+fn the_image_cell_says_when_the_older_model_made_it() {
+    // The cell's dim row: what the stream's tool item carries as its note.
+    let world = World::new("fallback-note");
+    let chat = StandIn::start();
+    let chatgpt = ChatGpt::without_images_2_6();
+    let out = draw_command(&world, &chat, &chatgpt, true)
+        .args(["--output-format", "stream-json"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("the binary runs");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let tool = events(&out)
+        .into_iter()
+        .find(|e| e["type"] == "item.completed" && e["item"]["name"] == "imagegen")
+        .expect("the imagegen call completes");
+    assert_eq!(
+        tool["item"]["note"], "Made with gpt-image-2 (Images 2.6 not available)",
+        "{tool}"
+    );
+}
+
+#[test]
+fn the_run_can_name_another_image_model() {
+    // `ALTER_ZERO_IMAGEGEN_MODEL` names the model every request asks for —
+    // Flare for speed, or an older one the backend still takes.
+    let world = World::new("flare");
+    let chat = StandIn::start();
+    let chatgpt = ChatGpt::start();
+    let out = draw_command(&world, &chat, &chatgpt, true)
+        .env("ALTER_ZERO_IMAGEGEN_MODEL", "gpt-image-2.6-flare")
+        .stdin(Stdio::null())
+        .output()
+        .expect("the binary runs");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let requests = chatgpt.requests();
+    let sent: serde_json::Value = serde_json::from_str(&requests[1].1).expect("a JSON body");
+    assert_eq!(sent["model"], "gpt-image-2.6-flare", "{sent}");
 }
 
 #[test]

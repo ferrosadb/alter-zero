@@ -63,7 +63,7 @@ fn every_entry_opens_on_a_role_chip_over_a_body_hung_on_the_gutter() {
     // id its result answers to.
     assert_eq!(
         texts[8],
-        format!(r#"     → read({{"path":"f"}})  {id}"#),
+        format!(r#"     → read({{"file_path":"f"}})  {id}"#),
         "{texts:?}"
     );
     assert!(!texts.iter().any(|t| t.contains("[tool")), "{texts:?}");
@@ -124,7 +124,7 @@ fn a_header_numbers_its_entry_and_estimates_its_size() {
         texts[3],
         format!(" USER  #2 · {}", estimate(count("hello")))
     );
-    let call = count("read") + count(r#"{"path":"f"}"#);
+    let call = count("read") + count(r#"{"file_path":"f"}"#);
     assert_eq!(
         texts[6],
         format!(
@@ -147,7 +147,10 @@ fn a_tool_call_row_lifts_the_tool_name_and_closes_on_its_id() {
     let id = first_call_id(&app);
     let lines = context_lines(&app, 80);
     let call = &lines[8];
-    assert_eq!(plain(call), format!(r#"     → read({{"path":"f"}})  {id}"#));
+    assert_eq!(
+        plain(call),
+        format!(r#"     → read({{"file_path":"f"}})  {id}"#)
+    );
     let name = call
         .spans
         .iter()
@@ -161,7 +164,7 @@ fn a_tool_call_row_lifts_the_tool_name_and_closes_on_its_id() {
         .iter()
         .find(|s| s.content.starts_with('('))
         .expect("an arguments span");
-    assert_eq!(args.content, r#"({"path":"f"})"#);
+    assert_eq!(args.content, r#"({"file_path":"f"})"#);
     assert_eq!(
         args.style.fg,
         Some(context_text_color()),
@@ -184,7 +187,10 @@ fn a_call_id_with_no_room_beside_its_call_takes_a_row_of_its_own() {
         .iter()
         .position(|t| t.contains("→ read("))
         .unwrap_or_else(|| panic!("{texts:?}"));
-    assert_eq!(texts[call], r#"     → read({"path":"f"})"#, "{texts:?}");
+    assert_eq!(
+        texts[call], r#"     → read({"file_path":"f"})"#,
+        "{texts:?}"
+    );
     assert_eq!(texts[call + 1], format!("     {id}"), "{texts:?}");
     assert!(texts.iter().all(|t| cols(t) <= 30), "{texts:?}");
 }
@@ -502,7 +508,7 @@ fn the_body_marks_the_row_every_entry_header_sits_on() {
     let body = context_body(&context_fixture(), 80);
     assert_eq!(body.headers, vec![0, 3, 6, 10, 15]);
     for &at in &body.headers {
-        let chip = body.lines[at].spans[0].content.trim().to_string();
+        let chip = body.lines()[at].spans[0].content.trim().to_string();
         assert!(
             ["SYSTEM", "USER", "ASSISTANT", "TOOL"].contains(&chip.as_str()),
             "row {at} opens an entry: {chip:?}"
@@ -861,7 +867,7 @@ fn context_cache_matches_a_fresh_build_and_reuses_it_unchanged() {
     let cached = cache.body(&app, 60).clone();
     assert_eq!(cached, fresh, "the cache serves exactly a fresh build");
     assert_eq!(cache.builds, 1, "first access builds");
-    assert_eq!(cache.line_count(&app, 60), fresh.lines.len());
+    assert_eq!(cache.line_count(&app, 60), fresh.len());
     let _ = cache.body(&app, 60);
     assert_eq!(cache.builds, 1, "an unchanged conversation is a cache hit");
 }
@@ -873,7 +879,7 @@ fn context_cache_rebuilds_on_new_history_a_width_change_and_a_rewind() {
     let _ = cache.body(&app, 60);
     assert_eq!(cache.builds, 1);
     app.record_user_message("fresh turn");
-    let grown: Vec<String> = cache.body(&app, 60).lines.iter().map(plain).collect();
+    let grown: Vec<String> = cache.body(&app, 60).lines().iter().map(plain).collect();
     assert_eq!(cache.builds, 2, "a history append rebuilds");
     assert!(
         grown.iter().any(|t| t.trim_end() == "  ⎿  fresh turn"),
@@ -882,7 +888,7 @@ fn context_cache_rebuilds_on_new_history_a_width_change_and_a_rewind() {
     let _ = cache.body(&app, 50);
     assert_eq!(cache.builds, 3, "a width change rebuilds");
     app.load_session(Vec::new()); // a rewind: same-or-shorter history, new generation
-    let cleared: Vec<String> = cache.body(&app, 50).lines.iter().map(plain).collect();
+    let cleared: Vec<String> = cache.body(&app, 50).lines().iter().map(plain).collect();
     assert_eq!(cache.builds, 4, "a generation bump rebuilds");
     assert!(
         !cleared.iter().any(|t| t.contains("fresh turn")),
@@ -942,7 +948,7 @@ fn context_cache_rebuilds_when_the_leading_fragments_change() {
         "Contents of /r/AGENTS.md (project instructions, checked into the codebase):\n\nguide"
             .to_string(),
     ));
-    let cached: Vec<String> = cache.body(&app, 60).lines.iter().map(plain).collect();
+    let cached: Vec<String> = cache.body(&app, 60).lines().iter().map(plain).collect();
     assert_eq!(cache.builds, 2, "an instructions change rebuilds");
     assert!(cached.iter().any(|t| t.contains("AGENTS.md")), "{cached:?}");
 }
@@ -962,7 +968,7 @@ fn context_cache_tracks_the_viewed_agents_window() {
     let rows = |cache: &mut ContextCache, app: &App| -> Vec<String> {
         cache
             .body(app, 80)
-            .lines
+            .lines()
             .iter()
             .map(|l| plain(l).trim_end().to_string())
             .collect()
@@ -1012,12 +1018,12 @@ fn the_context_cache_rebuilds_when_the_theme_changes() {
     let mocha = palette_of(Theme::Mocha).link;
     let dracula = palette_of(Theme::Dracula).link;
     assert!(
-        wears(&cache.body(&app, 60).lines, mocha),
+        wears(&cache.body(&app, 60).lines(), mocha),
         "the user chip in Mocha's link blue"
     );
     assert_eq!(cache.builds, 1);
     let switched = with_theme(Theme::Dracula, || {
-        let lines = cache.body(&app, 60).lines.clone();
+        let lines = cache.body(&app, 60).lines();
         (wears(&lines, dracula), wears(&lines, mocha))
     });
     assert_eq!(

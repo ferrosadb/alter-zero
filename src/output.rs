@@ -209,7 +209,16 @@ impl TurnRecords {
             | StreamEvent::ToolTitle(_)
             | StreamEvent::Offline { .. }
             | StreamEvent::Permission(_)
-            | StreamEvent::AskUser(_) => Vec::new(),
+            | StreamEvent::AskUser(_)
+            // Background compaction (`docs/background-compaction.md`): a
+            // summary starting, waiting, swapping or landing is the turn
+            // going on, not an answer — and a subagent's own stream is the
+            // only one that carries the last two.
+            | StreamEvent::CompactionStart { .. }
+            | StreamEvent::CompactionWaiting { .. }
+            | StreamEvent::CompactionSwap { .. }
+            | StreamEvent::CompactionLanded { .. }
+            | StreamEvent::CompactionUsage(_) => Vec::new(),
         }
     }
 

@@ -1,5 +1,7 @@
 //! OpenAI's **Responses** API as a wire format — the one the ChatGPT backend
-//! speaks, and the only one it speaks. See `docs/chatgpt.md`.
+//! speaks, and the only one it speaks, and the one xAI's API serves the Grok
+//! sign-in on, with three differences [`super::xai::serves`] decides. See
+//! `docs/chatgpt.md` and `docs/xai.md`.
 //!
 //! Everything here is a **translation**, in both directions, between that
 //! format and the Chat Completions currency the rest of the crate already
@@ -61,7 +63,17 @@ fn request<'a>(cfg: &ModelConfig, tools: &[Value], messages: &'a [ChatMessage]) 
     fields.insert("store".to_string(), json!(false));
     fields.insert("stream".to_string(), json!(true));
     if !tools.is_empty() {
-        fields.insert("tools".to_string(), json!(responses_tools(tools)));
+        let mut specs = responses_tools(tools);
+        // xAI's `/responses` refuses a few schema keywords outright, and an
+        // MCP server's tools often carry one (`docs/xai.md` *The wire*).
+        if super::xai::serves(cfg) {
+            for spec in &mut specs {
+                if let Some(parameters) = spec.get_mut("parameters") {
+                    super::xai::sanitize_schema(parameters);
+                }
+            }
+        }
+        fields.insert("tools".to_string(), json!(specs));
         fields.insert("tool_choice".to_string(), json!("auto"));
         fields.insert("parallel_tool_calls".to_string(), json!(true));
     }
@@ -71,14 +83,22 @@ fn request<'a>(cfg: &ModelConfig, tools: &[Value], messages: &'a [ChatMessage]) 
     // The Responses API spells reasoning as an object with an `effort`, the
     // same word Chat Completions uses — but `enabled: false` is not a thing
     // here, so `Off` sends *no* reasoning field rather than a disable the
-    // server would reject.
-    if let Some(mode) = cfg.thinking
-        && let Some(effort) = super::reasoning::effort_label(mode)
-    {
-        fields.insert(
-            "reasoning".to_string(),
-            json!({"effort": effort, "summary": "auto"}),
-        );
+    // server would reject. Except on xAI's API, whose off switch is the
+    // effort `none` — offered only where a model's ladder lists it, so only
+    // ever sent where it is accepted (`docs/xai.md` *The wire*).
+    match cfg.thinking {
+        Some(super::reasoning::ThinkingMode::Off) if super::xai::serves(cfg) => {
+            fields.insert("reasoning".to_string(), json!({"effort": "none"}));
+        }
+        Some(mode) => {
+            if let Some(effort) = super::reasoning::effort_label(mode) {
+                fields.insert(
+                    "reasoning".to_string(),
+                    json!({"effort": effort, "summary": "auto"}),
+                );
+            }
+        }
+        None => {}
     }
     // Codex's fast mode (`docs/fast-mode.md`): the selected speed tier's id,
     // top-level — `priority` — and nothing for standard, which is the
@@ -423,6 +443,8 @@ pub struct ToolStreams {
 struct StreamedCall {
     /// The [`ToolCallFragment::index`] its pieces carry.
     key: usize,
+    /// Its tool's wire name, once a frame named it.
+    name: String,
     named: bool,
     /// Some of its arguments streamed as deltas.
     streamed: bool,
@@ -440,6 +462,7 @@ impl ToolStreams {
             return None;
         }
         call.named = true;
+        call.name = name.to_string();
         Some(ToolCallFragment {
             index: call.key,
             name: name.to_string(),
@@ -479,6 +502,9 @@ impl ToolStreams {
             request.arguments.clone()
         };
         call.named = true;
+        if call.name.is_empty() {
+            call.name.clone_from(&request.name);
+        }
         call.streamed = true;
         call.finished = true;
         (!name.is_empty() || !arguments.is_empty()).then_some(ToolCallFragment {
@@ -486,6 +512,20 @@ impl ToolStreams {
             name,
             arguments,
         })
+    }
+
+    /// The call the model was still writing when the stream stopped — one
+    /// that opened or streamed but whose `output_item.done` never came — by
+    /// its tool's name, empty when no frame named it. The output cap stopping
+    /// a response mid-call is what leaves one: the round then has no call to
+    /// run, and the continuation says one was cut off
+    /// (`docs/unfinished-replies.md`).
+    #[must_use]
+    pub fn unfinished(&self) -> Option<String> {
+        self.calls
+            .iter()
+            .find(|call| !call.finished)
+            .map(|call| call.name.clone())
     }
 
     /// The call a frame belongs to, made when new: the one its `slot` names;
@@ -509,6 +549,7 @@ impl ToolStreams {
         });
         self.calls.push(StreamedCall {
             key,
+            name: String::new(),
             named: false,
             streamed: false,
             finished: false,
@@ -555,6 +596,9 @@ fn failure_message(value: &Value, data: &str) -> String {
                 .and_then(Value::as_str)
                 .or_else(|| e.as_str())
         })
+        // OpenAI's own `error` event names its message at the top level, as
+        // does the frame xAI can open a stream with (`docs/xai.md`).
+        .or_else(|| value.get("message").and_then(Value::as_str))
         .filter(|m| !m.trim().is_empty())
         .map_or_else(|| data.to_string(), str::to_string)
 }
@@ -663,7 +707,7 @@ mod tests {
     fn a_tool_round_becomes_a_function_call_item_and_its_output_item() {
         let assistant = ChatMessage {
             role: "assistant".to_string(),
-            content: MessageContent::Text("running it".to_string()),
+            content: MessageContent::Text("running it".into()),
             tool_calls: vec![ToolCallSpec::function(
                 "call_1",
                 "bash",
@@ -673,7 +717,7 @@ mod tests {
         };
         let result = ChatMessage {
             role: "tool".to_string(),
-            content: MessageContent::Text("a.txt".to_string()),
+            content: MessageContent::Text("a.txt".into()),
             tool_calls: Vec::new(),
             tool_call_id: Some("call_1".to_string()),
         };
@@ -696,7 +740,7 @@ mod tests {
         // tolerates `""`.
         let assistant = ChatMessage {
             role: "assistant".to_string(),
-            content: MessageContent::Text(String::new()),
+            content: MessageContent::Text(String::new().into()),
             tool_calls: vec![ToolCallSpec::function("c", "bash", "{}")],
             tool_call_id: None,
         };
@@ -755,6 +799,77 @@ mod tests {
             build_payload(&cfg, &[], &[user("hi")])
                 .get("reasoning")
                 .is_none()
+        );
+    }
+
+    /// A config whose requests go to xAI's API (`docs/xai.md`).
+    fn xai() -> ModelConfig {
+        let mut cfg = ModelConfig::fallback();
+        cfg.auth = crate::llm::AuthScheme::XaiGrok;
+        cfg.api_base = "https://api.x.ai/v1".to_string();
+        cfg
+    }
+
+    #[test]
+    fn off_on_xai_s_api_is_an_explicit_none_effort() {
+        // Elsewhere `Off` is no field at all, which on grok-4.3 would leave it
+        // reasoning at its default. xAI offers Off only on a model whose
+        // ladder lists `none`, so the `none` is always one it accepts.
+        use crate::llm::{ReasoningEffort, ThinkingMode};
+        let mut cfg = xai();
+        cfg.thinking = Some(ThinkingMode::Off);
+        let payload = build_payload(&cfg, &[], &[user("hi")]);
+        assert_eq!(payload["reasoning"], json!({"effort": "none"}));
+        // An effort rides as it does everywhere.
+        cfg.thinking = Some(ThinkingMode::Effort(ReasoningEffort::XHigh));
+        let payload = build_payload(&cfg, &[], &[user("hi")]);
+        assert_eq!(
+            payload["reasoning"],
+            json!({"effort": "xhigh", "summary": "auto"})
+        );
+        // A model with no ladder carries no reasoning field.
+        cfg.thinking = None;
+        assert!(
+            build_payload(&cfg, &[], &[user("hi")])
+                .get("reasoning")
+                .is_none()
+        );
+        // And no `include`: reasoning is replayed on no provider, so asking
+        // for its encrypted form would only download it.
+        assert!(
+            build_payload(&cfg, &[], &[user("hi")])
+                .get("include")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_request_to_xai_s_api_drops_the_schema_keywords_it_refuses() {
+        // `pattern` and `format` break the grammar xAI's `/responses` builds
+        // for a tool call's arguments — and an MCP server's schemas often
+        // carry them.
+        let tools = vec![json!({"type": "function", "function": {
+            "name": "fetch",
+            "description": "Fetch a page.",
+            "parameters": {"type": "object", "properties": {
+                "url": {"type": "string", "format": "uri"},
+                "pattern": {"type": "string", "pattern": "^a"},
+            }},
+        }})];
+        let payload = build_payload(&xai(), &tools, &[user("hi")]);
+        assert_eq!(
+            payload["tools"][0]["parameters"],
+            json!({"type": "object", "properties": {
+                "url": {"type": "string"},
+                "pattern": {"type": "string"},
+            }})
+        );
+        assert_eq!(payload["tools"][0]["name"], "fetch");
+        // Any other provider's request carries the schema as written.
+        let plain = build_payload(&ModelConfig::fallback(), &tools, &[user("hi")]);
+        assert_eq!(
+            plain["tools"][0]["parameters"]["properties"]["url"]["format"],
+            "uri"
         );
     }
 
@@ -858,6 +973,27 @@ mod tests {
     }
 
     #[test]
+    fn a_call_whose_item_never_finished_is_named_as_unfinished() {
+        // A response the output cap stopped mid-call never sends the call's
+        // `output_item.done`, so the round has no call to run — but the
+        // model was writing one, and the continuation says so
+        // (docs/unfinished-replies.md).
+        let mut streams = ToolStreams::default();
+        assert_eq!(streams.unfinished(), None, "no call at all");
+        streams.opened(Some(0), "read");
+        streams.finished(Some(0), &request("read", "{}"));
+        assert_eq!(streams.unfinished(), None, "every call finished");
+        streams.opened(Some(1), "write");
+        streams.fragment(Some(1), r#"{"content":"x"#.to_string());
+        assert_eq!(streams.unfinished().as_deref(), Some("write"));
+
+        // One that streamed without ever being named is a call all the same.
+        let mut unnamed = ToolStreams::default();
+        unnamed.fragment(None, "{".to_string());
+        assert_eq!(unnamed.unfinished().as_deref(), Some(""));
+    }
+
+    #[test]
     fn a_piece_with_no_output_index_never_joins_a_call_that_finished() {
         // A server sending neither the index nor the opening item: once a
         // call's item is done, the next piece is the next call's — and its
@@ -937,6 +1073,9 @@ mod tests {
         for frame in [
             r#"{"type":"response.failed","response":{"error":{"message":"rate limited"}}}"#,
             r#"{"type":"error","error":{"message":"rate limited"}}"#,
+            // OpenAI's own `error` event names its message at the top level,
+            // and so does the frame xAI can open a stream with.
+            r#"{"type":"error","code":"rate_limit_exceeded","message":"rate limited","param":null,"sequence_number":1}"#,
         ] {
             assert_eq!(
                 parse_event(frame),

@@ -152,6 +152,17 @@ spaces *before* it, a code block keeps its indent, a table keeps its
 borders. OSC 8 link carriers and image markers ride `Style` only and vanish
 with it (`docs/links.md`).
 
+**Read from the compact rows.** The walk leaves the page as the pager keeps
+it — one text slab, a style table and a span stream (`ui::cached_lines`) —
+and a row's spans sit back to back in the slab, so a row's text is one
+slice of it (`CachedLines::row_text`). The export reads each row there and
+writes it, trimmed, into one `String` sized to fit; no row is ever
+expanded into owned spans. Expanding them first — a `String` and a `Style`
+per highlighted token, then a `String` per row — peaked at 28 times the
+text on a 3 MB export and left 79 MB resident afterwards, since glibc keeps
+small blocks; the slab read peaks at about three times the text and leaves
+a tenth of it (`tests/export_memory.rs`).
+
 **A link keeps its address.** This is the one place the export is rendered
 differently from the screen on purpose. Where the terminal opens hyperlinks
 a reply's `[label](url)` is shown as its label alone, the address behind it
@@ -183,10 +194,12 @@ guessing which second the clock read.
 
 ## The clipboard
 
-The clipboard row goes through `/copy`'s own path
-(`clipboard::copy_to_clipboard`, `docs/copy.md`): arboard, with the OSC 52
-fallback for a headless, SSH or tmux session, the native lease held for the
-app's lifetime. Only the confirmation differs — `Copied the conversation to
+The clipboard row goes through `/copy`'s own path (`Session::copy_text` over
+`clipboard::copy_to_clipboard`, `docs/copy.md`), with the native lease held
+for the app's lifetime. That path is arboard, then the user's terminal. Inside
+tmux the terminal is reached through tmux's own buffer, and elsewhere through
+an OSC 52 escape. A conversation too long for an escape (100 000 bytes)
+still goes through tmux whole. Only the confirmation differs — `Copied the conversation to
 clipboard`, worded for what was actually copied, the `/donate` page's
 `Copied the BTC address to clipboard` sibling — or a red `Copy failed:
 {reason}`. A file write that fails is a red `Export failed: {reason}`.
@@ -202,8 +215,9 @@ Never a scrollback bullet (`docs/toast.md`).
 - `Action::OpenExportPicker` / `CloseExportPicker` / `Export(ExportTarget)`.
 - `ui::export_view` — `export_view_lines` (the page builder; its length is
   the reserved height), `export_picker_height`, `render_export_picker`, and
-  `export_text` (the plain-text render over `ui::transcript_lines` /
-  `ui::agent_transcript_lines`, the pager's own builders).
+  `export_text` (the plain-text render of the pager's own walks — the rows
+  `ui::transcript_lines` and `ui::agent_transcript_lines` expand, read
+  compact instead, a row's text at a time).
 - `tui::export::Session::export_conversation` — the clipboard write or the
   file write, and the toast.
 
@@ -227,8 +241,14 @@ Never a scrollback bullet (`docs/toast.md`).
   banner (title row first, cwd, hint, one blank, then the conversation),
   no trailing whitespace, one closing newline, the live tail mid-turn,
   wrapping at the width asked for, the viewed agent's transcript —
-  under its own banner — inside its session view, and a link's address
-  spelled out while the screen shows its label alone.
+  under its own banner — inside its session view, a link's address
+  spelled out while the screen shows its label alone, and the text byte
+  for byte what expanding the rows into owned spans produced, over every
+  shape a row takes at five widths and both link displays.
+- `ui/cached_lines.rs` — a row's text is its spans' text joined, across
+  appends, truncations, empty spans and wide glyphs.
+- `tests/export_memory.rs` — a 3 MB export's peak stays under four times
+  its text, and what it leaves resident under one.
 - `scripts/smoke.sh` Phase 122 — the page end to end in a real terminal,
   in a throwaway cwd: `/export` on an empty conversation toasts and writes
   nothing; after a settled reply the page opens with both rows and the
@@ -238,4 +258,6 @@ Never a scrollback bullet (`docs/toast.md`).
   above the message and the reply, no trailing whitespace, one closing
   newline) and the composer comes back; a second
   `/export`'s Enter on the clipboard row lands the same text in tmux's
-  paste buffer through the OSC 52 fallback; Esc closes without writing.
+  paste buffer through `tmux load-buffer`; Esc closes without writing. Phase 169
+  carries the clipboard row through a second tmux, at its defaults, to the
+  terminal behind it.

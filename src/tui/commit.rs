@@ -81,16 +81,17 @@ impl Session<'_> {
     /// site every resolution (`ToolEnd`, a rejection, an answer, a background
     /// launch, an interrupt) goes through.
     ///
-    /// A read, a search or a listing joins the **open collapsed group** and
-    /// commits nothing — the strip shows the group until something that is
-    /// not part of it arrives (`docs/tool-groups.md`); any other call closes
+    /// A read, a search, a listing, a shell command, a session step or an MCP
+    /// call joins the **open collapsed group** and commits nothing — the
+    /// strip shows the group until something that is not part of it arrives
+    /// (`docs/tool-groups.md`); any other call closes
     /// the group first, so the group's one line lands above the call's cell.
     /// What the call itself writes comes from [`ui::tool_commit_lines`],
     /// which reads the same history the resize repaint does: usually the
-    /// resolved call's collapsed cell, but a call inside a **parallel MCP
-    /// batch** holds its line until the run ends and then commits it as one
-    /// aggregated `Called deepwiki 2 times` line (`docs/mcp.md`). Returns
-    /// whether anything was due.
+    /// resolved call's collapsed cell, but under **Verbose output** a call
+    /// inside a **parallel MCP batch** holds its line until the run ends and
+    /// then commits it as one aggregated `Called deepwiki 2 times` line
+    /// (`docs/mcp.md`). Returns whether anything was due.
     ///
     /// The viewport is reseated first, like `StreamDone` does: a `!` shell
     /// turn's strip collapses the moment the call leaves the queue, and a
@@ -111,6 +112,7 @@ impl Session<'_> {
             self.app.tool_queue(),
             width,
             self.app.path_display(),
+            self.app.settings().verbose,
         ) else {
             return false;
         };
@@ -123,7 +125,7 @@ impl Session<'_> {
         true
     }
 
-    /// Close the open collapsed read/search group, committing its one settled
+    /// Close the open collapsed group, committing its one settled
     /// line — `Read 2 files, listed 1 directory (ctrl+o to expand)` — before
     /// whatever is not part of it reaches scrollback: a reply, a call of
     /// another kind, a steered message, a notice, the turn's end
@@ -142,7 +144,7 @@ impl Session<'_> {
         if !committing {
             return;
         }
-        let lines = ui::tool_group_lines(&self.app.history[range], width, self.app.path_display());
+        let lines = ui::tool_group_lines(&self.app.history, range, width, self.app.path_display());
         // The group's live cell leaves the strip as its line commits, so the
         // viewport is reseated first (invariant 3).
         let height = self.live_region_height();
@@ -155,7 +157,7 @@ impl Session<'_> {
     /// the report draws (`docs/hooks.md` *The hook-run cell*); a note with no
     /// report records cell-less, as it always has. The caller has finalised
     /// the streamed text before it (invariant 4). A cell is no part of an
-    /// open read/search group, so the group's line commits above it, and the
+    /// open collapsed group, so the group's line commits above it, and the
     /// viewport is reseated first, the tool cell's dance (invariant 3).
     pub(crate) fn commit_hook_note(
         &mut self,
@@ -189,7 +191,7 @@ impl Session<'_> {
     fn commit_notice(&mut self, role: Role, record: fn(&mut App, &str), text: &str) {
         let width = self.term.screen().width;
         let committing = self.commits_allowed();
-        // A notice is no part of an open read/search group (docs/tool-groups.md).
+        // A notice is no part of an open collapsed group (docs/tool-groups.md).
         self.close_tool_group(committing, width);
         if let Some(segment) = self.app.flush_streaming_segment()
             && committing
@@ -269,6 +271,7 @@ impl Session<'_> {
             tools.len(),
             width,
             self.app.path_display(),
+            self.app.settings().verbose,
         );
         if !lines.is_empty() {
             self.term.insert_before(lines);

@@ -308,6 +308,75 @@ fn repaint_lines_of_empty_history_is_empty() {
     assert!(repaint_lines(&[], 80, 10, &PathDisplay::VERBATIM, true).is_empty());
 }
 
+/// A conversation holding every kind of step the rebuild walk takes:
+/// messages (one with a code block), a collapsible run of reads, a `!`
+/// command's flush exec cell, a parallel MCP run, a compaction marker.
+fn segmented_history() -> Vec<HistoryItem> {
+    let mut ask = tool("mcp__deepwiki__ask_question", "q", ToolStatus::Ok, "answer");
+    ask.batch = Some(7);
+    let mut page = tool("mcp__deepwiki__read_wiki", "r", ToolStatus::Ok, "page");
+    page.batch = Some(7);
+    vec![
+        msg(Role::User, "first question"),
+        msg(
+            Role::Assistant,
+            "an answer\n\n```rust\nfn main() {}\n```\nafter the code",
+        ),
+        HistoryItem::Tool(tool(
+            "Read",
+            "/src/a.rs",
+            ToolStatus::Ok,
+            "1 fn a() {}\n2 fn b() {}",
+        )),
+        HistoryItem::Tool(tool("Read", "/src/b.rs", ToolStatus::Ok, "1 fn c() {}")),
+        msg(Role::Shell, "pwd"),
+        HistoryItem::Tool(tool("Bash", "pwd", ToolStatus::Ok, "/home/user")),
+        HistoryItem::Tool(ask),
+        HistoryItem::Tool(page),
+        HistoryItem::Compaction(bare_compaction("the summary")),
+        msg(Role::User, "second question"),
+        msg(
+            Role::Assistant,
+            "a reply long enough to wrap across several rows of a narrow terminal",
+        ),
+    ]
+}
+
+#[test]
+fn repaint_lines_is_the_last_rows_of_the_whole_conversation() {
+    // A purge rebuild keeps the conversation's newest `max_rows` rows, and
+    // the walk that finds them may render only the items those rows come
+    // from (docs/memory.md) — so whatever the cap cuts through, a group, an
+    // exec cell or a parallel run, the rows must be the whole render's tail.
+    let history = segmented_history();
+    for verbose in [true, false] {
+        let whole = conversation_lines(&history, 40, &PathDisplay::VERBATIM, verbose);
+        for max_rows in [0, 1, 2, 3, 5, 7, 11, 13, 17, 23, whole.len(), usize::MAX] {
+            let expected = &whole[whole.len().saturating_sub(max_rows)..];
+            assert_eq!(
+                repaint_lines(&history, 40, max_rows, &PathDisplay::VERBATIM, verbose),
+                expected,
+                "max_rows {max_rows}, verbose {verbose}"
+            );
+        }
+    }
+}
+
+#[test]
+fn repaint_lines_renders_only_the_items_its_rows_come_from() {
+    // A long conversation's rebuild costs what its kept tail does: the
+    // walk renders from the newest item back until it has `max_rows`, never
+    // the whole history to throw most of it away (docs/memory.md).
+    let history: Vec<HistoryItem> = (0..200)
+        .map(|i| msg(Role::Assistant, &format!("reply {i}\nits second line")))
+        .collect();
+    let before = crate::ui::assistant::fed_lines();
+    let rows = repaint_lines(&history, 80, 6, &PathDisplay::VERBATIM, true);
+    let fed = crate::ui::assistant::fed_lines() - before;
+    assert_eq!(rows.len(), 6);
+    assert!(fed <= 6, "rendered {fed} reply lines to keep 6 rows");
+}
+
 #[test]
 fn repaint_tail_repaints_the_partial_reply_rows_already_committed() {
     // Mid-stream repaint (the Ctrl+O overlay return): the tail must carry
@@ -481,6 +550,8 @@ fn the_compaction_cell_appends_the_token_shrink_and_auto_tag() {
         after: 2_100,
         auto: true,
         secs: 0,
+        kept: 0,
+        background: false,
     };
     let text = plain(&compaction_lines(&compaction, 120)[0]);
     assert!(text.starts_with(&format!("● {COMPACTED_NOTICE}")), "{text}");
@@ -497,6 +568,8 @@ fn a_manual_compaction_cell_shows_the_shrink_without_the_auto_tag() {
         after: 300,
         auto: false,
         secs: 0,
+        kept: 0,
+        background: false,
     };
     let text = plain(&compaction_lines(&compaction, 120)[0]);
     assert!(text.contains("1k → 300 tokens"), "{text}");
@@ -515,6 +588,8 @@ fn the_compaction_cell_appends_its_duration_between_the_shrink_and_the_auto_tag(
         after: 507,
         auto: true,
         secs: 36,
+        kept: 0,
+        background: false,
     };
     let text = plain(&compaction_lines(&compaction, 120)[0]);
     assert!(text.contains("2.1k → 507 tokens · 36s · auto"), "{text}");
@@ -523,6 +598,28 @@ fn the_compaction_cell_appends_its_duration_between_the_shrink_and_the_auto_tag(
     long.auto = false;
     let text = plain(&compaction_lines(&long, 120)[0]);
     assert!(text.ends_with("tokens · 1m 36s"), "{text}");
+}
+
+#[test]
+fn a_background_compaction_cell_says_so_in_place_of_auto() {
+    // `● Context compacted · 170k → 82k tokens · 47s · background` — a
+    // summary written while the agent kept working (docs/background-compaction.md).
+    let compaction = crate::app::Compaction {
+        summary: "s".into(),
+        timestamp: String::new(),
+        before: 170_000,
+        after: 82_000,
+        auto: true,
+        secs: 47,
+        kept: 3,
+        background: true,
+    };
+    let text = plain(&compaction_lines(&compaction, 120)[0]);
+    assert!(
+        text.ends_with("170k → 82k tokens · 47s · background"),
+        "{text}"
+    );
+    assert!(!text.contains("auto"), "{text}");
 }
 
 #[test]

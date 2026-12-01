@@ -100,10 +100,11 @@ a line without them reads exactly as before:
 | `approval_required` | needed an approval nobody could give: a headless (`-p`) run asks no one | the approval seam |
 | `tool_call_limit` | was refused by the `/settings` **Max tool calls** ceiling | `run_agent` |
 | `backend_error` | was in flight when the turn's request failed | `App::fail_stream` |
+| `cut_off` | never ran: the provider cut the reply off at its output-token cap while the call's arguments were still arriving (`docs/unfinished-replies.md` *A call cut off part-way*) | `run_agent` |
 
 The wire names are codex's where codex has one (`tool_error`, `timed_out`,
 `interrupted`, `rejected`). The rest name what only this app has: auto mode's
-classifier, hooks, headless runs and the call ceiling.
+classifier, hooks, headless runs, the call ceiling and a call cut off part-way.
 
 ### How the facts travel
 
@@ -148,9 +149,10 @@ exactly as `StreamEvent::Usage` carried them:
   agent's requests. The conversation's own requests, `/compact`'s
   summarization included, carry no `agent`.
 - **`compact`** is present, as `true`, only on the request that wrote a
-  compaction's summary (`/compact` or auto-compact, `docs/compact.md`). That
-  request is the conversation's own, and its cost is the one an analysis
-  most often wants to set apart: it reads the whole context to replace it.
+  compaction's summary (`/compact`, `docs/compact.md`, or a summary written
+  in the background, `docs/background-compaction.md`). That request is the
+  conversation's own, and its cost is the one an analysis most often wants
+  to set apart: it reads the whole context to replace it.
 
 All five counts are always written, zeros included, so a reader needs no
 defaults. Their meaning is the per-turn `summary`'s: a finished turn's
@@ -158,7 +160,11 @@ defaults. Their meaning is the per-turn `summary`'s: a finished turn's
 lines it produced, and its `cached`/`cache_write` the sums of theirs. A
 subagent's lines are not in that sum (they are its group entry's), and a
 compaction has no `summary`: its `compact` line is followed by the
-`compaction` record instead.
+`compaction` record instead. A summary written in the background is in no
+turn's sum either, though its line can sit among a turn's: it is written
+where the summary finished, and the turn went on meanwhile, so the
+`compaction` record it made follows it after the turn's own lines and items
+of that while.
 
 ### Where the line sits
 
@@ -207,10 +213,10 @@ through the two ways it is rewritten:
   became of the conversation around it, and a background agent's request can
   finish inside a turn that is then cut (an undone submission, a withdrawn
   attempt) while the agent runs on.
-- **A resume** adopts the file. `session::parse_usage` reads the usage lines
-  back, each placed after the history items that precede it in the file, so a
-  later rewrite keeps them where they were. The payload holds no position: the
-  file's order is the record of it.
+- **A resume** adopts the file. The load's one pass (`session::parse_rollout`)
+  reads the usage lines back, each placed after the history items that
+  precede it in the file, so a later rewrite keeps them where they were. The
+  payload holds no position: the file's order is the record of it.
 
 The loop records the conversation's requests as their `Usage` event arrives
 (`tui::stream`) and a subagent's as its own does (`tui::agent`). One reply

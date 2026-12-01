@@ -21,6 +21,20 @@ paid for.
 | **Improve the docs** | A `docs/` page that no longer matches the code is a bug. So is a `CHANGELOG.md` entry that does not say what a user will notice. |
 | **Add a model provider** | Usually a `[providers.<id>]` block in [`providers.toml`](providers.toml) — the file's own header documents every key. For your own use alone, the same block in `~/.alter-zero/providers.toml` needs no change here ([`docs/user-providers.md`](docs/user-providers.md)). A provider with a new authentication shape or wire format is a feature: agree it first ([`docs/llm.md`](docs/llm.md)). |
 
+## AI-assisted contributions
+
+AI-assisted and AI-generated code are welcome. If you use AI to implement a
+feature, use the most capable coding model you have access to rather than
+choosing a model for speed alone.
+
+If you used AI, name the model or models in your pull request description and
+briefly say what you used each one for. Include the model version if you know it.
+
+You're responsible for what you submit. Review the diff, make sure you can
+explain the changes, and run the relevant checks. The same
+[design](#design-before-implementing) and [testing](#test-driven-development)
+requirements apply whether you wrote the code yourself or generated it with AI.
+
 ## Getting set up
 
 You need [rustup](https://rustup.rs) and a C compiler. The toolchain is pinned
@@ -173,7 +187,8 @@ red run is read for what it is.
 | Smoke suite | `cargo build && scripts/smoke.sh` | you changed `src/tui/`, `term.rs`, or anything you can only see on screen |
 | Smoke suite's own tests | `bash scripts/smoke/selftest.sh` | you changed `scripts/smoke/lib.sh` or `scripts/smoke.sh` — the phase readers and the selector, in under a second |
 | Live provider tests | `OPENROUTER_API_KEY=… cargo test --test live_openrouter -- --ignored --nocapture` | you changed a provider, a wire format, or the context assembly |
-| Memory gates | `cargo test --test image_turn_memory`, `--test model_parse_memory`, `--test image_paste_memory` | you changed anything that allocates per turn, per request or per picture |
+| Memory gates | `cargo test --test <name>` for the matching `tests/*_memory.rs` (`ls tests/*_memory.rs`: per turn, per request, per picture, per command's output, per read, per resume, …) | you changed anything that allocates per turn, per request, per picture, per command or per file it reads |
+| Whole-session stress | `cargo build --release && python3 scripts/stress_mem.py target/release/alter-zero --turns 12` (`--massif DIR` for heap snapshots per stage), and `python3 scripts/mixed_mem.py target/release/alter-zero` for a session that ends on `/resume` | you want the end-to-end figure: a real binary, a loopback stand-in for the model, large outputs, reads, edits, writes, Ctrl+O, Ctrl+D, a resize, `/clear` and `/resume` (`docs/memory.md`) |
 | Telemetry collector | `(cd telemetry && node --test)` | you changed `telemetry/` |
 | Release tooling | `scripts/release.sh selftest` and `scripts/release.sh check` | you changed `scripts/release/`, `install.sh` or `npm/` |
 | npm launcher | `(cd npm && node --test)` | you changed `npm/` |

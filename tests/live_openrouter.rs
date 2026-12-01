@@ -47,6 +47,7 @@ fn backend_with(model: String, thinking: Option<ThinkingMode>, vision: Option<bo
         api_base: "https://openrouter.ai/api/v1".to_string(),
         api_model_base: "https://openrouter.ai/api/v1".to_string(),
         api_key: Some(key),
+        api_key_env: "OPENROUTER_API_KEY".to_string(),
         auth: alter_zero::llm::AuthScheme::ApiKey,
         wire_api: alter_zero::llm::WireApi::Chat,
         temperature: Some(0.0),
@@ -203,6 +204,7 @@ fn live_anthropic_prompt_cache_writes_then_reads() {
         api_base: "https://openrouter.ai/api/v1".to_string(),
         api_model_base: "https://openrouter.ai/api/v1".to_string(),
         api_key: Some(key),
+        api_key_env: "OPENROUTER_API_KEY".to_string(),
         auth: alter_zero::llm::AuthScheme::ApiKey,
         wire_api: alter_zero::llm::WireApi::Chat,
         temperature: Some(0.0),
@@ -681,6 +683,7 @@ fn live_environment_context_reaches_the_model() {
         api_base: "https://openrouter.ai/api/v1".to_string(),
         api_model_base: "https://openrouter.ai/api/v1".to_string(),
         api_key: Some(key),
+        api_key_env: "OPENROUTER_API_KEY".to_string(),
         auth: alter_zero::llm::AuthScheme::ApiKey,
         wire_api: alter_zero::llm::WireApi::Chat,
         temperature: Some(0.0),
@@ -758,6 +761,7 @@ fn live_scratchpad_context_reaches_the_model() {
         api_base: "https://openrouter.ai/api/v1".to_string(),
         api_model_base: "https://openrouter.ai/api/v1".to_string(),
         api_key: Some(key),
+        api_key_env: "OPENROUTER_API_KEY".to_string(),
         auth: alter_zero::llm::AuthScheme::ApiKey,
         wire_api: alter_zero::llm::WireApi::Chat,
         temperature: Some(0.0),
@@ -814,6 +818,7 @@ fn scratchpad_targets(scratchpad: &std::path::Path, cwd: &str, task: &str) -> Ve
         api_base: "https://openrouter.ai/api/v1".to_string(),
         api_model_base: "https://openrouter.ai/api/v1".to_string(),
         api_key: Some(key),
+        api_key_env: "OPENROUTER_API_KEY".to_string(),
         auth: alter_zero::llm::AuthScheme::ApiKey,
         wire_api: alter_zero::llm::WireApi::Chat,
         temperature: Some(0.0),
@@ -923,6 +928,7 @@ fn live_scratchpad_write_runs_without_a_permission_prompt() {
         api_base: "https://openrouter.ai/api/v1".to_string(),
         api_model_base: "https://openrouter.ai/api/v1".to_string(),
         api_key: Some(key),
+        api_key_env: "OPENROUTER_API_KEY".to_string(),
         auth: alter_zero::llm::AuthScheme::ApiKey,
         wire_api: alter_zero::llm::WireApi::Chat,
         temperature: Some(0.0),
@@ -2388,6 +2394,7 @@ fn live_classifier() -> alter_zero::llm::classifier::SafetyClassifier {
         api_base: "https://openrouter.ai/api/v1".to_string(),
         api_model_base: "https://openrouter.ai/api/v1".to_string(),
         api_key: Some(key),
+        api_key_env: "OPENROUTER_API_KEY".to_string(),
         auth: alter_zero::llm::AuthScheme::ApiKey,
         wire_api: alter_zero::llm::WireApi::Chat,
         temperature: Some(0.0),
@@ -2639,6 +2646,7 @@ fn live_tools_setting_decides_whether_the_model_is_offered_any() {
         api_base: "https://openrouter.ai/api/v1".to_string(),
         api_model_base: "https://openrouter.ai/api/v1".to_string(),
         api_key: Some(key),
+        api_key_env: "OPENROUTER_API_KEY".to_string(),
         auth: alter_zero::llm::AuthScheme::ApiKey,
         wire_api: alter_zero::llm::WireApi::Chat,
         temperature: Some(0.0),
@@ -2708,6 +2716,7 @@ fn live_error_retry_setting_bounds_the_attempts() {
         api_base: "https://127.0.0.1:9/v1".to_string(),
         api_model_base: "https://127.0.0.1:9/v1".to_string(),
         api_key: Some("sk-does-not-matter".to_string()),
+        api_key_env: "OPENROUTER_API_KEY".to_string(),
         auth: alter_zero::llm::AuthScheme::ApiKey,
         wire_api: alter_zero::llm::WireApi::Chat,
         temperature: None,
@@ -2775,6 +2784,7 @@ fn live_temperature_setting_rides_the_request() {
             api_base: "https://openrouter.ai/api/v1".to_string(),
             api_model_base: "https://openrouter.ai/api/v1".to_string(),
             api_key: Some(key.clone()),
+            api_key_env: "OPENROUTER_API_KEY".to_string(),
             auth: alter_zero::llm::AuthScheme::ApiKey,
             wire_api: alter_zero::llm::WireApi::Chat,
             temperature,
@@ -2830,6 +2840,7 @@ fn live_max_tool_calls_bounds_a_parallel_batch() {
         api_base: "https://openrouter.ai/api/v1".to_string(),
         api_model_base: "https://openrouter.ai/api/v1".to_string(),
         api_key: Some(key),
+        api_key_env: "OPENROUTER_API_KEY".to_string(),
         auth: alter_zero::llm::AuthScheme::ApiKey,
         wire_api: alter_zero::llm::WireApi::Chat,
         temperature: Some(0.0),
@@ -3401,6 +3412,7 @@ fn skill_backend_and_context(
         api_base: "https://openrouter.ai/api/v1".to_string(),
         api_model_base: "https://openrouter.ai/api/v1".to_string(),
         api_key: Some(key),
+        api_key_env: "OPENROUTER_API_KEY".to_string(),
         auth: alter_zero::llm::AuthScheme::ApiKey,
         wire_api: alter_zero::llm::WireApi::Chat,
         temperature: Some(0.0),
@@ -4123,6 +4135,15 @@ fn batch_rows(text: &str, width: u16) -> StyledRows {
         .collect()
 }
 
+/// [`batch_rows`] for a reply streamed as far as `text`, its last line
+/// rendered the way the strip renders a line still growing: a URL running
+/// to its end carries a target only once it was interned
+/// (`docs/links.md` *A URL still forming*).
+fn batch_rows_so_far(text: &str, width: u16) -> StyledRows {
+    let growing = text.rsplit('\n').next().unwrap_or_default();
+    alter_zero::links::rendering_growing_line(growing, || batch_rows(text, width))
+}
+
 /// CLAUDE.md invariant 2 over a real reply, at `width`: every committed row
 /// extends a stable prefix of the final render, scrollback + strip are the
 /// reply so far at every prefix, and the commits plus `finish` reconstruct it
@@ -4154,7 +4175,7 @@ fn assert_live_stream_renders(full: &str, width: u16, bounds: &[usize], ctx: &st
         on_screen.extend(preview.iter().cloned());
         assert_eq!(
             on_screen,
-            batch_rows(prefix, width),
+            batch_rows_so_far(prefix, width),
             "{ctx}: scrollback + strip must be the reply so far after {end} bytes \
              (chunk boundary: {at_chunk}, w={width})\ncommitted {committed:?}\npreview {preview:?}"
         );

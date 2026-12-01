@@ -38,6 +38,7 @@ mod diff;
 mod discord;
 mod donate;
 mod drafts;
+mod effort;
 mod export;
 mod file_picker;
 mod hooks_menu;
@@ -84,7 +85,7 @@ pub use self::commands::{
     CommandEffect, CommandMenu, INIT_BUSY_NOTICE, INIT_PROMPT, RESUME_BUSY_NOTICE, SlashCommand,
     command_query, matching_commands,
 };
-pub use self::compact::{COMPACT_VERB, Compaction};
+pub use self::compact::{BackgroundCompaction, COMPACT_VERB, Compaction, CompactionRow};
 pub(crate) use self::compact::{estimate_messages_tokens, message_tokens};
 pub use self::composer::{SHELL_EMPTY_NOTICE, shell_query};
 pub use self::context_usage::{ContextUsagePage, ContextUsageRow};
@@ -92,6 +93,7 @@ pub use self::diff::{DiffFilter, DiffFocus, DiffReview};
 pub use self::discord::{DISCORD_COPIED_NOTICE, DISCORD_INVITE, DiscordPage};
 pub use self::donate::{DONATION_ADDRESSES, DonatePicker, DonationAddress};
 pub use self::drafts::{ArgField, ArgsScanner, ToolDraft, ToolDrafts, previewed_display};
+pub use self::effort::{EffortPicker, EffortStop};
 pub use self::export::{EXPORT_EMPTY_NOTICE, ExportPicker, ExportTarget, export_file_name};
 pub use self::file_picker::FileSearch;
 pub use self::hooks_menu::{HooksLevel, HooksMenu};
@@ -139,7 +141,8 @@ pub use self::theme::{Theme, ThemePicker, ThemeRow, parse_theme_file, theme_file
 pub use self::tips::ShownTip;
 pub use self::tool_group::{
     EditLines, GROUP_HINT_HOLD, GroupCounts, GroupHintItem, GroupKind, ToolPlacement, edit_lines,
-    group_counts, group_kind, group_run, is_group_member, leading_group_calls, pending_edit_lines,
+    group_counts, group_description, group_kind, group_run, is_group_member, leading_group_calls,
+    pending_edit_lines, read_session, step_session,
 };
 pub use self::tools::{
     ERROR_TOOL_OUTPUT, INTERRUPT_TOOL_OUTPUT, LIVE_ACTIVE_SPAN, LiveTail, PathDisplay,
@@ -149,11 +152,11 @@ pub use self::turn::{
     CONNECTION_LOST_NOTICE, INTERRUPT_NOTICE, InterruptedTurn, SHELL_VERB, STATUS_VERBS,
     StatusVerb, StreamError, VERB_ROTATION, Withdrawn, format_elapsed, format_timeout,
 };
-pub(crate) use self::types::count_tokens;
 pub use self::types::{
     DebugPage, EntryJump, HistoryItem, HookNote, Message, PagerMove, Role, SessionInfo, Toast,
     ToastKind, View,
 };
+pub(crate) use self::types::{IMAGE_INPUT_TOKENS, count_tokens};
 pub use self::usage::{
     USAGE_EMPTY_NOTICE, USAGE_REFRESH_SECS, UsagePage, UsageSection, UsageTarget,
 };
@@ -268,8 +271,8 @@ pub struct App {
     /// ends one round) and by every turn start.
     round_reasoning: Vec<usize>,
     /// Where the reply attempt now streaming began: the [`history`](Self::history)
-    /// length at its first piece of output — the mark a
-    /// [`StreamEvent::Retrying`] withdraws back to
+    /// length and the `/compact` summary's at its first piece of output — the
+    /// mark a [`StreamEvent::Retrying`] withdraws back to
     /// ([`withdraw_attempt`](App::withdraw_attempt), `docs/offline.md` *A
     /// connection lost mid-reply*). Set by [`track_attempt`](App::track_attempt)
     /// at the first piece of [attempt output] since an event of any other kind,
@@ -278,7 +281,7 @@ pub struct App {
     ///
     /// [`StreamEvent::Retrying`]: crate::stream::StreamEvent::Retrying
     /// [attempt output]: crate::stream::StreamEvent::is_attempt_output
-    attempt_floor: Option<usize>,
+    attempt_floor: Option<turn::AttemptFloor>,
     /// Whether the in-flight `/compact` turn was **auto-triggered** (the gauge
     /// crossed the threshold) vs the manual command — recorded onto the marker
     /// so its cell can say `· auto`. Meaningful only while
@@ -323,13 +326,15 @@ pub struct App {
     /// carries beside the conversation: part of every whole-context
     /// estimate, so the gauge counts them before any provider has.
     tools_estimate: u64,
-    /// One auto-compact attempt per user turn (codex's per-turn semantics):
-    /// set when a compact turn ends **any** way — landed, interrupted, or
-    /// failed — and cleared when the next real turn begins, so a compaction
-    /// that didn't (or couldn't) shrink the context never re-triggers in a
-    /// tight loop, and an Esc'd one isn't immediately restarted against the
-    /// user's wishes. See `docs/compact.md`.
-    auto_compact_blocked: bool,
+    /// The summary being written in the background, or written and held
+    /// until a turn swaps it in (`docs/background-compaction.md`). A history
+    /// that moves under it leaves it stale
+    /// ([`background_compaction_stale`](Self::background_compaction_stale)),
+    /// which the boundary drops at its next loop bottom.
+    background_compaction: Option<BackgroundCompaction>,
+    /// How long that summary has been written for — the boundary's clock,
+    /// injected per draw ([`set_compaction_elapsed`](Self::set_compaction_elapsed)).
+    compaction_elapsed: Option<Duration>,
     /// The streaming strip preview's row count, injected by the boundary before
     /// each draw ([`set_stream_preview_rows`], the [`set_status_times`]
     /// pattern): 1 for a normal reply's single-row preview, the forming block's
@@ -405,6 +410,15 @@ pub struct App {
     /// re-highlighting all of history every open. Read via
     /// [`history_generation`](Self::history_generation).
     history_generation: u64,
+    /// Bumped when the conversation is **replaced or rewound** — a `/clear`,
+    /// a `/resume` load, a backtrack — and by nothing else. Unlike
+    /// [`history_generation`](Self::history_generation), which also moves for
+    /// changes that leave what was said alone (a re-render, an agent's entry
+    /// updated in place, a failed attempt withdrawn), so a background summary
+    /// started in one epoch is never applied in another, and one already paid
+    /// for survives everything else (`docs/background-compaction.md`
+    /// *Failures and edges*).
+    history_epoch: u64,
     /// Which screen is showing (Ctrl+O toggles to the tool-output view).
     pub view: View,
     /// The Git review snapshot and navigation state, released on close.
@@ -677,6 +691,10 @@ pub struct App {
     /// sibling (no text entry) over the two export targets — the clipboard
     /// or a `conversation-….txt` file in the cwd. See `docs/export.md`.
     pub export_picker: Option<ExportPicker>,
+    /// The open `/effort` page; `None` when closed. A composer-replacing
+    /// page with no text entry: the active model's thinking levels as a
+    /// slider, its knob a preview until confirmed. See `docs/effort.md`.
+    pub effort_picker: Option<EffortPicker>,
     /// The open `/context` page; `None` when closed. The `/donate` page's
     /// sibling (no text entry) over the context window's breakdown, counted
     /// when it opens and re-counted at the loop bottom whenever its inputs
@@ -1128,10 +1146,16 @@ impl App {
 
     /// Inject the active model's reasoning capability + mode (a `/model`
     /// switch, the startup seed, or the boundary's support probe) — `None`
-    /// for a model with no reasoning, which also blanks the footer's mode and
-    /// makes Ctrl+T explain instead of cycle. See `docs/reasoning.md`.
+    /// for a model with no reasoning, which also blanks the footer's mode,
+    /// makes Ctrl+T explain instead of cycle, and closes an open `/effort`
+    /// page, which has no ladder left to show. A new ladder under that page
+    /// needs nothing here: its stops are derived per draw and its knob holds
+    /// a mode, not a position (`docs/effort.md`). See `docs/reasoning.md`.
     pub fn set_thinking(&mut self, thinking: Option<(ReasoningSupport, ThinkingMode)>) {
         self.thinking = thinking.map(|(support, mode)| ThinkingState { support, mode });
+        if self.thinking.is_none() {
+            self.effort_picker = None;
+        }
     }
 
     /// Inject the active model's speed tiers + selection (a `/model` switch,
@@ -1151,13 +1175,7 @@ impl App {
                 state.mode = state.support.next_mode(state.mode);
                 Action::SetThinking(state.mode)
             }
-            None => {
-                let model = self
-                    .session
-                    .as_ref()
-                    .map_or("This model", |s| s.model.as_str());
-                Action::Toast(format!("{model} does not support thinking"))
-            }
+            None => Action::Toast(self.no_thinking_notice()),
         }
     }
 
@@ -1374,6 +1392,7 @@ impl App {
     fn clear_conversation(&mut self) {
         self.history.clear();
         self.history_generation += 1;
+        self.history_epoch += 1;
         // The group's calls went with the history they were held in.
         self.drop_tool_group();
         // A cleared slate holds no tasks — the boundary resets the shared
@@ -1387,9 +1406,8 @@ impl App {
         // A fresh slate — but the system prompt and the standing AGENTS.md
         // instructions still ride the next request, so the gauge re-seats on
         // the estimate rather than hard-zeroing (a bare session still reads
-        // 0). Auto-compact re-arms.
+        // 0).
         self.refresh_context_used();
-        self.auto_compact_blocked = false;
         // The last request described the conversation that just went; what
         // the session spent stays in the ledger (`docs/context-usage.md`).
         self.last_usage = None;

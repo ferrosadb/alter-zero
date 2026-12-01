@@ -235,13 +235,34 @@ pub(super) const MCP_CALLING_PREFIX: &str = "Calling ";
 pub(super) const MCP_CALLING_SUFFIX: &str = "…";
 pub(super) const MCP_CALLED_PREFIX: &str = "Called ";
 
-/// The collapsed read/search group's glyphs (`docs/tool-groups.md`): the `…`
+/// The collapsed group's glyphs (`docs/tool-groups.md`): the `…`
 /// that closes an open group's `● Reading 2 files…` line, and the `$ ` its
 /// `⎿` hint row puts in front of a command (a read's hint is its path).
 pub(super) const TOOL_GROUP_ACTIVE_SUFFIX: &str = "…";
 pub(super) const TOOL_GROUP_COMMAND_PROMPT: &str = "$ ";
 
-/// How long a command in an open read/search group must have run before the
+/// What a session step's `⎿` row puts in front of a session its call could
+/// not name by its command — `session b7x2k9m1q ← y⏎`, since `$ b7x2k9m1q`
+/// would read as a program (`docs/tool-groups.md` *Session steps*).
+pub(super) const TOOL_GROUP_SESSION_PROMPT: &str = "session ";
+
+/// What a failed command's `⎿` row says before its exit code —
+/// `$ cargo test (exit 101)` (`docs/tool-groups.md` *What the row says*).
+pub(super) const TOOL_GROUP_EXIT_LABEL: &str = "exit ";
+
+/// Between a group's first clause about commands or sessions and how many of
+/// them errored — `Ran 3 shell commands · 1 errored` (`docs/tool-groups.md`
+/// *Failures*).
+pub(super) const TOOL_GROUP_ERRORED_SEPARATOR: &str = " · ";
+
+/// What the collapsed group calls the commands that exited non-zero or died
+/// of a signal, `· 1 errored`: such a command still ran and printed what it
+/// printed, which the model read, so `failed` overstated it. Drawn in the
+/// line's dim like the rest of it — no red on what is a fact about the turn
+/// (`docs/tool-groups.md` *Failures*).
+pub(super) const TOOL_GROUP_ERRORED: &str = "errored";
+
+/// How long a command in an open collapsed group must have run before the
 /// group's `⎿` row wears its clock — `$ grep -rn todo . (12s · 34 lines)` —
 /// the reference's two seconds, so a fast command never flashes one and a
 /// slow one does not look frozen (`docs/tool-groups.md` *The hint row*).
@@ -263,12 +284,15 @@ pub(super) const TOOL_PEEK_ROWS: usize = 4;
 /// The marker spliced in (before the closing `)`) when a collapsed header's
 /// command is cut at [`TOOL_HEADER_MAX_LINES`] lines,
 /// [`TOOL_HEADER_MAX_COLS`] columns or [`TOOL_HEADER_MAX_ROWS`] rows
-/// (`tool_header_lines`).
+/// (`tool_header_lines`) — and at the end of the collapsed group's `⎿ $`
+/// row, which cuts a command by the same three budgets
+/// (`docs/tool-groups.md` *What the row says*).
 pub(super) const TOOL_HEADER_ELLIPSIS: &str = "…";
 
-/// How many **lines** of a command the collapsed header shows before the rest
-/// is cut — Claude Code's `Bash(…)` header keeps two (`docs/tools.md`
-/// *Long headers*). The Ctrl+O transcript shows every line.
+/// How many **lines** of a command the collapsed header — and the collapsed
+/// group's `⎿ $` row — shows before the rest is cut — Claude Code's
+/// `Bash(…)` header keeps two (`docs/tools.md` *Long headers*). The Ctrl+O
+/// transcript shows every line.
 pub(super) const TOOL_HEADER_MAX_LINES: usize = 2;
 
 /// How many display **columns** of a command the collapsed header shows
@@ -754,6 +778,14 @@ pub(super) const INLINE_DIFF_MAX_CELLS: usize = 40_000;
 pub(super) const TOOL_WRITING: &str = "Writing…";
 pub(super) const TOOL_WRITING_PREFIX: &str = "Writing ";
 pub(super) const TOOL_WRITING_SUFFIX: &str = "…";
+
+/// The dim note a `write` still being generated shows **in its path's
+/// place**, `● Write(waiting for path…)`, until the path has closed
+/// (`docs/write-streaming.md` *Waiting for the path*). Some models write the
+/// `content` first, so a whole file can stream while nothing names it, and a
+/// bare `● Write` read like a call that takes no arguments. On a row too
+/// narrow for it the note gives way to [`TOOL_HEADER_ELLIPSIS`].
+pub(super) const TOOL_PATH_PENDING: &str = "waiting for path…";
 
 /// The display-row budget — and ceiling — of a `read`/`write`/`edit` cell's
 /// inline peek before the `… +N lines (ctrl+o to expand)` hint (Claude-Code's
@@ -1336,6 +1368,9 @@ pub(super) const DEVICE_TITLE_PREFIX: &str = "Sign in to ";
 /// The device page's instruction, in two rows: `Visit {uri}` then this.
 pub(super) const DEVICE_VISIT_PREFIX: &str = "Visit ";
 pub(super) const DEVICE_ENTER_LINE: &str = "and enter this one-time code";
+/// The same row when the link already carries the code (xAI's prefilled
+/// page, `docs/xai.md`): the user lands on it typed, and only confirms it.
+pub(super) const DEVICE_CONFIRM_LINE: &str = "and confirm this one-time code";
 
 /// A **browser** sign-in's twin of the pair above (`docs/chatgpt.md`): there
 /// is no code to follow the link, because the browser redirects back to this
@@ -1632,6 +1667,101 @@ pub(super) const SPINNER_PREVIEW_GAP: usize = THEME_PREVIEW_GAP;
 /// interrupt)` behind the eight-cell track), the `/theme` sample's width. A terminal with less than the list, the gap and this stacks the
 /// preview under the list.
 pub(super) const SPINNER_PREVIEW_MIN_COLS: usize = THEME_PREVIEW_MIN_COLS;
+
+// --- The `/effort` slider (docs/effort.md): the active model's thinking
+// levels on one track, the family's frame, header and dim chrome around
+// it. No list and no search line — a slider is adjusted, not searched. ---
+
+/// The page's title, in the pages' title dress.
+pub(super) const EFFORT_TITLE: &str = "Thinking effort";
+
+/// The dim line under the title, around the model's name: `How much gpt-5.5
+/// thinks before it answers`.
+pub(super) const EFFORT_SUBTITLE_LEAD: &str = "How much ";
+pub(super) const EFFORT_SUBTITLE_TAIL: &str = " thinks before it answers";
+
+/// What the subtitle adds while a turn runs: a confirmed level rides the
+/// *next* request, and the turn already streaming keeps the one it started
+/// with (`docs/reasoning.md`).
+pub(super) const EFFORT_SUBTITLE_MID_TURN: &str = ", from the next message on";
+
+/// The subtitle's subject before the boundary has named the model.
+pub(super) const EFFORT_MODEL_FALLBACK: &str = "the model";
+
+/// The key hint closing the page, `d` taking the knob to the default.
+pub(super) const EFFORT_HINT: &str =
+    "←/→ to adjust · d for default · Enter to confirm · Esc to cancel";
+
+/// The hint where [`EFFORT_HINT`] does not fit: the `d` clause goes, so the
+/// three the page cannot be used without stay whole.
+pub(super) const EFFORT_HINT_SHORT: &str = "←/→ to adjust · Enter to confirm · Esc to cancel";
+
+/// The hint on a model that takes exactly one level: no key moves a knob
+/// with nowhere to go, so the page does not offer one.
+pub(super) const EFFORT_HINT_SINGLE: &str = "The only level this model offers · Esc to close";
+
+/// The dim words over the track's two ends: left is a quicker reply, right
+/// a more thorough one.
+pub(super) const EFFORT_AXIS_LOW: &str = "faster";
+pub(super) const EFFORT_AXIS_HIGH: &str = "deeper";
+
+/// The knob — the stop the keys move. A glyph of its own (and bold, in
+/// [`effort_knob_color`]) rather than a brighter `●`, so it reads apart from
+/// the stops behind it under a theme whose inks sit close together. Its
+/// span is also what the hidden cursor's seat is found by.
+pub(super) const EFFORT_KNOB: &str = "◉";
+
+/// A stop the knob has passed, and one still ahead of it.
+pub(super) const EFFORT_STOP_PASSED: &str = "●";
+pub(super) const EFFORT_STOP_AHEAD: &str = "○";
+
+/// The track between two stops: filled behind the knob, thin ahead of it.
+pub(super) const EFFORT_TRACK_FILLED: &str = "━";
+pub(super) const EFFORT_TRACK_AHEAD: &str = VIEW_RULE;
+
+/// The track length the page aims for, whatever the ladder's: the columns
+/// from one stop to the next are this over the steps, so a four-level
+/// ladder and an eight-level one draw about the same slider. Sixty-four,
+/// since the longest ladder there is — off and seven levels — then stands
+/// nine columns a step, the least that seats `max ✓` beside `ultra`.
+pub(super) const EFFORT_TRACK_COLS: usize = 64;
+
+/// The most columns from one stop to the next — what keeps a two-level
+/// `off ━━ on` toggle from stretching across the screen.
+pub(super) const EFFORT_PITCH_MAX: usize = 20;
+
+/// The dim word under the default stop, and the caption's two tags.
+pub(super) const EFFORT_DEFAULT_TAG: &str = "default";
+pub(super) const EFFORT_CURRENT_TAG: &str = "current";
+
+/// The most rows the description under the caption takes; a provider's
+/// line past them is cut with a `…`.
+pub(super) const EFFORT_DESCRIPTION_MAX_ROWS: usize = 3;
+
+/// The filled track's colour at column `col` of a `total`-column track: the
+/// accent at its left end running to the reasoning purple at its right —
+/// the picker family's selection colour into the one hue that means
+/// *thinking* ([`status_thinking_color`], the footer's mode). Keyed on the
+/// **track's** columns, never the fill's, so a cell keeps its colour as the
+/// knob passes it.
+pub(super) fn effort_track_color(col: usize, total: usize) -> Color {
+    let t = if total <= 1 {
+        0.0
+    } else {
+        col as f32 / (total - 1) as f32
+    };
+    lerp_color(model_selected_color(), status_thinking_color(), t)
+}
+
+/// The knob's ink — the brightest there is, bold on top.
+pub(super) fn effort_knob_color() -> Color {
+    palette().text
+}
+
+/// The track and the stops ahead of the knob — the frame's dim.
+pub(super) fn effort_ahead_color() -> Color {
+    model_meta_color()
+}
 
 // --- The inline `/theme` picker (docs/theme.md). codex's theme picker in
 // this TUI's dress: the family's header, frame and `❯` search line over one
@@ -2726,6 +2856,15 @@ pub(super) const OFFLINE_RIPPLE_GAP: &str = "  ";
 /// turn is waiting — so the row fits one 80-column line beside an ordinary
 /// host and leaves the reassurance to the count ticking.
 pub(super) const OFFLINE_ROW_LEAD: &str = "No connection to ";
+
+/// The background compaction row while its summary is being written
+/// (`docs/background-compaction.md` *What the user sees*) — the elapsed
+/// follows after ` · `.
+pub(super) const COMPACTION_WRITING_ROW: &str = "Compacting in the background";
+
+/// The background compaction row once its summary is written and held — the
+/// ceiling's share of the window follows, with its `%`.
+pub(super) const COMPACTION_HELD_ROW: &str = "Summary ready · swaps in at ";
 pub(super) const OFFLINE_ROW_TAIL: &str = " — trying again · ";
 
 /// Dim grey — the committed `"{done verb} for {n}"` turn summary.

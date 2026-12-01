@@ -38,6 +38,335 @@ release heading when a version is cut.
   Markers split across SSE frames still match, and a reply that merely mentions
   the tokens is left alone.
 
+## [0.21.0] - 2026-11-30
+
+### Added
+
+- **`/effort` sets how much the model thinks, on a slider.** The new command
+  lays out every thinking level the active model takes, lowest to highest:
+  **←/→** move the knob, **d** takes it back to the model's default,
+  **Enter** confirms, **Esc** cancels. Under the
+  track it says what the level is for — in the provider's own words where
+  the model's listing describes its levels, as ChatGPT's does — and marks
+  the level the provider calls the model's default and the one the session
+  is running. It works while a turn is running; the new level applies from
+  your next message. Ctrl+T still cycles the same levels one step at a time,
+  and both now confirm with the level's description where the provider gives
+  one, such as `Thinking: high — Greater reasoning depth for complex
+  problems`. On a model with no thinking, `/effort` says so and opens
+  nothing (`docs/effort.md`).
+
+- **Image generation uses Images 2.6 and can edit the newest images in the
+  conversation.** The `imagegen` tool now asks for OpenAI's newest image
+  model, `gpt-image-2.6-sunburst`.
+  - With `num_last_images_to_include` it edits, or takes as references, the
+    newest 1 to 5 images in the conversation: the way to name a picture that
+    has no file, such as one an MCP tool returned. They go up as the
+    conversation holds them, oldest first. A call names its images this way
+    or by `referenced_image_paths`, never both, and one asking for more
+    images than the conversation holds is refused before anything is sent.
+  - If the image backend does not take `gpt-image-2.6-sunburst` yet, the
+    image is made with `gpt-image-2` instead. The image's cell says so on a
+    dim row, `Made with gpt-image-2 (Images 2.6 not available)`, and the
+    model is told too. Nothing is billed for the refused request, nothing
+    more is sent if you press Esc meanwhile, and if `gpt-image-2` fails too
+    the error gives both answers.
+  - `ALTER_ZERO_IMAGEGEN_MODEL` names another image model for a run, such as
+    `gpt-image-2.6-flare` for speed (`docs/imagegen.md`).
+
+- **Sign in with an xAI account to use Grok on your SuperGrok subscription.**
+  `/login` → **Sign in with an account** → **xAI Grok** shows a one-time
+  code beside a link that already has the code filled in. Open the link and
+  approve the code, from any device, so this also works over SSH. `/model`
+  then lists the Grok models xAI's API offers your account, each with its
+  context window, whether it reads images, and the reasoning levels **Ctrl+T**
+  cycles. On grok-4.3, which can stop reasoning, that includes Off. Tool
+  schema keywords xAI's API refuses, such as an MCP server's `format` or
+  `pattern`, are left out of what is sent, so one such server can't fail
+  every request. A refusal says what to do: no active subscription, credits
+  used up, or a sign-in to renew, and an account whose plan lists no models
+  says so in `/model` rather than showing an empty list. A server error or a
+  rate limit while you approve the code doesn't end the sign-in: it keeps
+  waiting for your approval. Several sessions can use the sign-in at once:
+  when one renews it, the others pick up the new token instead of being
+  signed out, and a sign-in kept under a variable your own `providers.toml`
+  renames stays there. This is an unofficial route, as xAI
+  documents no sign-in for other apps, so it may stop working without notice
+  (`docs/xai.md`).
+
+### Changed
+
+- **Shell commands fold into the collapsed tool line, and say what they are
+  for while they run.** With **Verbose output** off, the default, a `bash`
+  command no longer gets a cell of its own with three rows of output. It
+  joins the collapsed line beside the reads and searches. While it runs, the
+  line shows the model's own description of the command over the command
+  itself, `● Run the setup wizard… (ctrl+o to expand)` over
+  `⎿ $ ./configure.sh`, with its clock once it has run two seconds. Once the
+  run is over the line reads `Ran 2 shell commands, read 3 files (ctrl+o to
+  expand)`.
+  - `bashsend`, `bashwait`, `bashkill` and `bashlist` fold in too, as `typed
+    into 1 session`, `waited on 1 session`, `stopped 1 session` and `listed
+    the running sessions`. Each session counts once. Their row names the
+    session by its command, such as `$ ./configure.sh ← y⏎`, and a listing's
+    row says what it found, such as `2 sessions running`. An answer to a
+    session started in the same run, or a wait on it, keeps that command's
+    description; a stop does not, since it ends what the description
+    describes.
+  - Type *run some shell commands* in the offline demo to watch it.
+  - A long command, such as a heredoc that writes a whole file, shows its
+    first two lines on the row, cut with `…`, as a command's own cell does.
+    Ctrl+O shows all of it.
+  - A command that exits with an error is counted, in the line's own dim,
+    `Ran 3 shell commands · 1 errored`. The row says how a command ended when
+    it did not simply finish: `(exit 101)`, `(waiting for input)`,
+    `(waiting for a password)`, `(still running)`.
+  - A command started in the background, moved there with **Ctrl+B**, or
+    refused keeps its own cell. Ctrl+O still shows every call whole, and
+    turning **Verbose output** on in `/settings` brings back a cell per call
+    with its live output (`docs/tool-groups.md`).
+
+- **MCP calls fold into the collapsed tool line too.** With **Verbose
+  output** off, the default, a call to an MCP server's tool no longer leaves
+  a `Called Deepwiki (ctrl+o to expand)` line of its own between the reads
+  and commands around it. It joins their collapsed line, which names the
+  servers called and how many calls there were: `Called Deepwiki 2 times,
+  read 3 files (ctrl+o to expand)`. While a call runs, the line's row shows
+  the call the way its permission prompt does, `⎿ Deepwiki -
+  ask_question(repoName: "…")`, with its clock once it has run two seconds.
+  - A call the server answered with an error is counted, `Called Deepwiki 2
+    times · 1 errored`, and its row says `(errored)`. A call that never ran,
+    because it was refused or cut short with Esc, keeps its own red cell.
+  - A parallel batch of MCP calls is the same line, counting the whole
+    batch from the start. A permission prompt about one of its calls keeps
+    the line open above it, with the calls still waiting shown as one
+    `● Calling Deepwiki 2 times…` cell.
+  - Ctrl+O still shows every call whole, and **Verbose output** brings back
+    a `Called Deepwiki` line per call (`docs/tool-groups.md`).
+
+- **The file tools name their file `file_path`, as Claude Code's do.**
+  `read`, `write` and `edit` now take the file as `file_path` instead of
+  `path`, so a model trained on Claude Code's tools sends the name it
+  expects, and a hook written for Claude Code reads `tool_input.file_path`
+  here too. **A hook of your own that reads `tool_input.path` needs the new
+  name.** A model that still sends `path` is not refused: a resumed
+  conversation replays calls made with it, and they keep working
+  (`docs/tools.md`).
+
+- **A model you pick starts at its provider's own default thinking level.**
+  It used to start at `medium` whenever the model offered it. Where a
+  model's listing names a default (OpenRouter, ChatGPT, xAI and Venice do,
+  and Antigravity for the model its own agent starts on), a fresh
+  `/model` pick now starts there instead: a model its provider runs at
+  `high` starts at `high`, and one it runs at `minimal` starts at
+  `minimal`. A model its provider says does not think unless asked starts
+  at `off`: a default of `none`, or OpenRouter's `default_enabled: false`
+  (`anthropic/claude-opus-4.8`, `openai/gpt-5.4`, `deepseek/deepseek-v3.2`).
+  Models whose listing names no default still start at `medium`, and a
+  level you chose yourself is kept.
+
+- **Venice models offer their own thinking levels and start at their own
+  default.** Every effort-capable Venice model used to get `low`, `medium`
+  and `high`. Venice lists each model's levels, so those are what Ctrl+T and
+  `/effort` offer now, `xhigh` and `max` included where a model takes them,
+  and `medium` left out where it does not. A model starts at the level
+  Venice names as its default. This applies through the Agent Zero API too.
+
+- **A long turn compacts while it runs, without stopping.** Compaction used
+  to wait until a turn ended, so one long task (twenty rounds of file reads
+  and test logs) could fill the model's context window and end on the
+  provider's error before compaction ever started. Now, once the context
+  passes a start line, a summary of the conversation is written in the
+  background while the agent keeps working, shown as a dim `Compacting in the
+  background` row under the status line. It is swapped in at the next step
+  once the context reaches its ceiling, 85% of a 200k window. The agent only
+  waits, under a `Compacting…` status, when the summary isn't written by
+  then.
+  - Everything since the summary started stays word for word: the last tool
+    outputs, a test log's failures included, are not summarized away.
+  - Between turns there is no blocking `Compacting…` turn any more: the
+    summary is written in the background, and a message you send meanwhile
+    goes out at once.
+  - The `● Context compacted` line now ends in `· background` and shows the
+    size of the context at the moment it was replaced. A failed summary
+    shows an error toast, and after two failures none is tried again until
+    a compaction lands.
+  - Subagents compact the same way. A subagent that outgrew its model's
+    context window used to end on the provider's error (and on Ollama
+    silently lost its task). Now it summarizes its own conversation in the
+    background, swaps the summary in at its own ceiling and finishes. Its
+    session view shows the `Compacting…` wait and the `Context compacted`
+    line like the main one does.
+  - **Auto compact** in `/settings` still turns all of it off, and `/compact`
+    by hand works as before.
+- **The compaction summary is written from the conversation alone.**
+  `/compact` and auto-compact used to send the summarizer the agent's own
+  system prompt and the `<system-reminder>` that carries your AGENTS.md, so
+  the summary could restate instructions every request re-sends anyway, and
+  the persona could pull the summarizer into carrying on the task. It now
+  gets a short system prompt of its own and the conversation, with no
+  `<system-reminder>` of any kind: not AGENTS.md, not the skill and agent
+  listings, not a hook's added context. AGENTS.md and the listings still ride
+  every request after the compaction, as before. A SessionStart or
+  UserPromptSubmit hook's added context, which no request sends again, is now
+  kept word for word beside your messages, where it used to survive only if
+  the summary repeated it.
+
+- **Long sessions take about half the memory.** In a twelve-turn session of
+  large command outputs, big file reads, edits, writes and long replies,
+  measured with the new `scripts/stress_mem.py`, the app's peak went from
+  124 MB to 60 MB, and what it holds after a `/clear` from 65 MB to 32 MB.
+  - Opening Ctrl+D took 40 MB on that session and now takes 8 MB: its view
+    of the context is kept the compact way the Ctrl+O transcript is.
+  - Resizing the terminal, `/clear`, a rewind and `--resume` no longer build
+    the whole conversation's screen at once to redraw it, which cost up to
+    96 MB on a wide terminal each time, even with a picture in the
+    conversation, and they render only the part of a long conversation they
+    redraw. A subagent's session view no longer copies its conversation to
+    redraw it.
+  - Each turn grows the app less: the conversation's text is shared between
+    the copies a request makes instead of copied every round, and the
+    transcript's bookkeeping for each row takes half the space it did.
+  - `read` of a few lines of a huge file costs those lines, not the file: 50
+    lines at the end of a 90 MB log took 90 MB.
+  - Resuming a long conversation reads its file once instead of four times,
+    the `/resume` list reads only the start of each file, and launching reads
+    your input history once instead of holding it three times over.
+  - `/export` of a long conversation takes a tenth of the memory it did:
+    85 MB to 9 MB for a 3 MB transcript.
+  - A lifecycle hook on one event no longer makes every other event build
+    its payload: a single `Stop` hook made an 8.9 MB `write` cost 30 MB.
+  - A large MCP tool result costs 40% less on its way in.
+  - `read` of an image too large to send no longer reads the file to say
+    so: a 128 MB photo took 128 MB.
+  - A long streaming reply keeps a fifth of the memory it did while it
+    streams.
+  - A session at rest is about 2.5 MB smaller on Linux (12.6 MB to 10.0 MB
+    for a signed-in session of a release build): the functions it runs at
+    startup are laid out side by side again, a list that had fallen behind
+    several recent features (`docs/text-layout.md`).
+
+### Fixed
+
+- **A file cut off at the model's output limit is no longer half-handled.**
+  When a provider stops a reply at its output token limit in the middle of a
+  `write`, nothing was ever going to be written, but what happened next
+  depended on the provider:
+  - On ChatGPT and xAI (the Responses API), the half-written file's cell
+    stayed on screen, frozen, and the model's next `write` was drawn into it:
+    its file streamed unseen under the old one's lines. That cell now goes
+    when its round ends. The model was also told to "continue directly from
+    where it stopped", which some models took as "paste the rest of the file
+    into the reply". It is now told the call never ran and to write the file
+    in parts.
+  - On OpenRouter and the other Chat Completions providers, and on
+    Anthropic's API, the cut call ran with half its arguments and failed with
+    `EOF while parsing a string`. It now never runs: its cell says
+    `Cut off at the output token limit · never ran` under the file's name, and
+    the model is told the same as above.
+  - A model whose calls keep getting cut off stops after two more tries with
+    the usual output-limit error, instead of trying for as long as it likes
+    (`docs/unfinished-replies.md`).
+
+- **A file the agent writes contents-first says its path is still to come.**
+  Some models write a file's contents before its path, so the whole file
+  streamed into its cell under a bare `● Write`, which looked like a call
+  with no file at all. The header now keeps its parentheses and reads
+  `● Write(waiting for path…)` until the path arrives, then names the file
+  as before (`docs/write-streaming.md`).
+
+- **Re-reading a model's capabilities at startup no longer resets your
+  thinking level.** The app checks a saved model's listing again when an
+  update has something new to remember about it. That check used to put the
+  thinking level back to the model's default; it now keeps the level you
+  chose wherever the model still offers it. And when the provider's list no
+  longer names the model at all, the app keeps what it knew, where it used
+  to drop the model's thinking levels and its context gauge
+  (`docs/effort.md`).
+
+- **Two sessions saving a key at the same moment no longer undo each
+  other.** API keys and sign-in tokens are kept in one file,
+  `~/.alter-zero/.env`, rewritten whole on each save. A save in one terminal
+  could land between another session's read and write of that file, and the
+  other session's write then put back what was there before: a key you had
+  just saved was gone, or a renewed sign-in token was replaced by the spent
+  one and the next launch asked you to sign in again. Each save now waits for
+  the other to finish (`docs/llm.md`).
+
+- **A pasted-key xAI provider handles MCP tools that use `format` or
+  `pattern`.** A tool schema's `format` keyword can make xAI fail or hang a
+  request, and a `pattern` it can't compile is refused outright, so one MCP
+  server with such a tool can make every request fail. Requests to xAI's API left
+  those keywords out only on the Responses API. They now do on Chat
+  Completions too, which an `xai` block in your own `providers.toml` uses by
+  default (`docs/xai.md`).
+
+- **Agent Zero API** now sends chat completions to `https://llm.agent-zero.ai/v1`.
+  The model list still comes directly from Venice.
+
+- **`/copy` and `/export` reach your clipboard from tmux on a remote
+  server.** Run inside tmux on a VPS over SSH, `/copy` said `Copied last
+  message to clipboard` while nothing reached the clipboard of the machine
+  you were typing on. `/export`'s clipboard row and every page that copies
+  something (`/donate`, `/sponsor`, `/discord`, the `/login` code, `/mcp`,
+  `/secrets`, `/usage`) did the same. With no clipboard on the server, the
+  copy fell back to an OSC 52 escape, and tmux's default
+  `set-clipboard external` drops one sent by an application.
+  - Inside tmux the text now goes into tmux's own buffer, and tmux sends it
+    on to your terminal: `tmux load-buffer -w`, which tmux's defaults let
+    through. A long conversation from `/export` goes through whole.
+  - A tmux older than 3.2 gets the escape wrapped in tmux's passthrough,
+    then once more bare.
+  - Inside tmux or GNU screen, and over SSH, the copy now reaches your
+    terminal even when the machine's own clipboard took it, since that
+    clipboard may be the server's.
+  - Your terminal must accept OSC 52, and tmux must know it can. tmux
+    assumes so for `xterm*` terminal types; for another, add
+    `set -as terminal-features ',<TERM>:clipboard'` to your `~/.tmux.conf`
+    (`docs/copy.md`).
+
+- **A compaction keeps its whole summary when a request is retried.** A
+  summary that ran past the model's output limit goes on in a second
+  request. When that request was retried, after a dropped connection or a
+  busy provider's `429` or `503`, the retry also threw away what the first
+  request had written. The compaction (`/compact`, or the automatic one
+  once the context window fills, `-p` runs included) then put only the
+  summary's ending in place of the conversation. A retry now takes back
+  only what its own failed request streamed (`docs/offline.md`).
+
+- **A retry after a mid-reply `/clear` takes back the whole failed
+  attempt.** A `/clear` pressed while a reply streamed could leave the
+  retry's bookkeeping pointing into the cleared conversation. If the next
+  turn's connection then dropped, the retry kept the thought the failed
+  attempt had shown, next to the one the retried reply showed
+  (`docs/offline.md`).
+
+- **A command that prints without end no longer takes the app down.** A
+  command printing faster than the app could take in its output, such as
+  `yes` or a `cat` of a big file, had its output queued without bound, and
+  the queue kept the app from noticing the command's time was up: an endless
+  one was never stopped, and the app grew until the system killed it. A
+  command now waits for the app to catch up, as it would in a terminal, and
+  stops when its time is up (`docs/memory.md`).
+
+- **An MCP server that logs while you are idle no longer grows the app's
+  memory.** Every notification a server sent between tool calls was kept
+  for good: 200,000 log lines took 40 MB. They are now read and let go.
+
+- **`read` of a file with no end stops at Esc.** `read` of `/dev/zero` or a
+  similar file used to fill memory until the system killed the app; it now
+  reads in bounded memory, and Esc stops it.
+
+- **An MCP server streaming one event without end no longer grows the app's
+  memory.** An event's data is now held to the 16 MiB a message may be, and
+  a sign-in server's answer to 64 KiB.
+
+- **A conversation or the input history is never left cut off by a
+  rewrite.** Closing the app while it rewrote a conversation after a rewind,
+  or compacted the input history at launch, could leave the file partly
+  written. Both are now written beside the file and put in its place once
+  whole.
+
 ## [0.20.0] - 2026-11-23
 
 ### Added
@@ -2889,7 +3218,8 @@ release heading when a version is cut.
   release whose notes come from this file — driven end to end by
   `scripts/release.sh`, which also rehearses a release locally.
 
-[Unreleased]: https://github.com/linuztx/alter-zero/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/linuztx/alter-zero/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/linuztx/alter-zero/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/linuztx/alter-zero/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/linuztx/alter-zero/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/linuztx/alter-zero/compare/v0.17.0...v0.18.0

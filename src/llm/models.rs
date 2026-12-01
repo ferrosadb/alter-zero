@@ -7,7 +7,7 @@ use std::io::Read;
 use serde::Deserialize;
 
 use super::config::ModelConfig;
-use super::reasoning::{ReasoningEffort, ReasoningSupport};
+use super::reasoning::{LevelDescriptions, ReasoningEffort, ReasoningSupport, ThinkingMode};
 use super::service_tier::ServiceTier;
 use super::{LlmError, Result};
 use crate::stream::CancelToken;
@@ -333,6 +333,7 @@ fn anthropic_reasoning(caps: &serde_json::Value) -> Option<ReasoningSupport> {
             .and_then(|types| types.get("disabled"))
             .is_none_or(|leaf| supported(Some(leaf))),
         default_effort: None,
+        descriptions: Some(LevelDescriptions::NONE),
     })
 }
 
@@ -360,20 +361,47 @@ fn flat_reasoning(record: &serde_json::Value) -> Option<ReasoningSupport> {
         .and_then(serde_json::Value::as_array)
         .map(|list| list.iter().filter_map(serde_json::Value::as_str).collect())
         .unwrap_or_default();
-    let mut efforts: Vec<ReasoningEffort> = tiers
-        .iter()
-        .filter_map(|t| ReasoningEffort::parse(t))
-        .collect();
-    efforts.sort_by_key(|e| ReasoningEffort::LADDER.iter().position(|l| l == e));
-    efforts.dedup();
+    let (efforts, offers_none) = listed_efforts(&tiers);
     if efforts.is_empty() {
         return None;
     }
     Some(ReasoningSupport {
-        can_disable: tiers.iter().any(|t| t.trim().eq_ignore_ascii_case("none")),
+        can_disable: offers_none,
         efforts,
         default_effort: None,
+        descriptions: Some(LevelDescriptions::NONE),
     })
+}
+
+/// The efforts a provider's list of level labels names, canonically ordered
+/// and deduplicated, and whether it offers `"none"` — the off switch, which
+/// is not a rung.
+fn listed_efforts(labels: &[&str]) -> (Vec<ReasoningEffort>, bool) {
+    let mut efforts: Vec<ReasoningEffort> = labels
+        .iter()
+        .filter_map(|label| ReasoningEffort::parse(label))
+        .collect();
+    efforts.sort_by_key(|e| ReasoningEffort::LADDER.iter().position(|l| l == e));
+    efforts.dedup();
+    let offers_none = labels
+        .iter()
+        .any(|label| label.trim().eq_ignore_ascii_case("none"));
+    (efforts, offers_none)
+}
+
+/// The level a record names as the model's default (`docs/effort.md` *The
+/// default*) — OpenRouter's `default_effort`, the ChatGPT backend's
+/// `default_reasoning_level`, xAI's `default_reasoning_effort`, Venice's
+/// `defaultReasoningEffort` — as a mode: an effort, or the APIs' `none` as
+/// [`ThinkingMode::Off`], a model that does not think unless asked. `None` for
+/// a missing value or a label off the ladder; whether the model offers it is
+/// [`ReasoningSupport::default_mode`]'s to check.
+fn default_level(value: Option<&serde_json::Value>) -> Option<ThinkingMode> {
+    let label = value?.as_str()?;
+    if label.trim().eq_ignore_ascii_case("none") {
+        return Some(ThinkingMode::Off);
+    }
+    ReasoningEffort::parse(label).map(ThinkingMode::Effort)
 }
 
 /// Can this client actually call the model? Copilot's list carries records
@@ -424,8 +452,9 @@ fn is_callable(record: &serde_json::Value) -> bool {
 
 /// The effort ladder offered when a provider says "reasoning-capable" without
 /// enumerating levels (OpenRouter's null `supported_efforts` means "all
-/// accepted"; Venice's `supportsReasoningEffort` names none) — the three
-/// levels every effort-taking provider accepts.
+/// accepted"; a Venice record with `supportsReasoningEffort` and no
+/// `reasoningEffortOptions` names none) — the three levels every
+/// effort-taking provider accepts.
 const DEFAULT_EFFORTS: [ReasoningEffort; 3] = [
     ReasoningEffort::Low,
     ReasoningEffort::Medium,
@@ -442,8 +471,9 @@ const DEFAULT_EFFORTS: [ReasoningEffort; 3] = [
 ///   `default_effort`. Absent that object, `"reasoning"`/`"reasoning_effort"`
 ///   in `supported_parameters` still marks support (default ladder).
 /// - **Venice**: `model_spec.capabilities.supportsReasoning` (+
-///   `supportsReasoningEffort` for the ladder; without it the model is an
-///   on/off-only reasoner — efforts empty).
+///   `supportsReasoningEffort` for a ladder — `reasoningEffortOptions` where
+///   the record lists it, `defaultReasoningEffort` its default; without it
+///   the model is an on/off-only reasoner — efforts empty).
 ///
 /// `None` when the record advertises no reasoning at all.
 fn reasoning_support_of(record: &serde_json::Value) -> Option<ReasoningSupport> {
@@ -480,14 +510,26 @@ fn reasoning_support_of(record: &serde_json::Value) -> Option<ReasoningSupport> 
             }
             None => (DEFAULT_EFFORTS.to_vec(), false),
         };
-        let default_effort = reasoning
-            .get("default_effort")
-            .and_then(serde_json::Value::as_str)
-            .and_then(ReasoningEffort::parse);
+        let can_disable = !mandatory || offers_none;
+        // `default_enabled: false` is the record saying the model does not
+        // reason unless the request asks, so the API's default is Off, and
+        // `default_effort` only the level it reasons at once asked. Where Off
+        // is not a mode the model has, that named level stays the default
+        // (docs/effort.md *The default*).
+        let thinks_by_default = reasoning
+            .get("default_enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let default_effort = if thinks_by_default || !can_disable {
+            default_level(reasoning.get("default_effort"))
+        } else {
+            Some(ThinkingMode::Off)
+        };
         return Some(ReasoningSupport {
             efforts,
-            can_disable: !mandatory || offers_none,
+            can_disable,
             default_effort,
+            descriptions: Some(LevelDescriptions::NONE),
         });
     }
     // OpenRouter's supported_parameters, when no reasoning object was sent.
@@ -501,6 +543,7 @@ fn reasoning_support_of(record: &serde_json::Value) -> Option<ReasoningSupport> 
                 efforts: DEFAULT_EFFORTS.to_vec(),
                 can_disable: true,
                 default_effort: None,
+                descriptions: Some(LevelDescriptions::NONE),
             });
         }
     }
@@ -529,6 +572,7 @@ fn reasoning_support_of(record: &serde_json::Value) -> Option<ReasoningSupport> 
                 efforts: Vec::new(),
                 can_disable: true,
                 default_effort: None,
+                descriptions: Some(LevelDescriptions::NONE),
             });
         };
         let mut efforts: Vec<ReasoningEffort> = levels
@@ -547,6 +591,7 @@ fn reasoning_support_of(record: &serde_json::Value) -> Option<ReasoningSupport> 
             can_disable: true,
             efforts,
             default_effort: None,
+            descriptions: Some(LevelDescriptions::NONE),
         });
     }
     // The ChatGPT backend's `supported_reasoning_levels` — like Copilot it
@@ -573,15 +618,57 @@ fn reasoning_support_of(record: &serde_json::Value) -> Option<ReasoningSupport> 
         if efforts.is_empty() {
             return None;
         }
+        // The one listing that says what a level is **for**: each object
+        // entry's `description`, kept per mode for the `/effort` page
+        // (`docs/effort.md`). A listed `none` is the off switch, so its line
+        // describes `Off`; an entry without one describes nothing.
+        let described = levels.iter().filter_map(|level| {
+            let label = level.get("effort")?.as_str()?;
+            let text = level.get("description")?.as_str()?;
+            let mode = if label.trim().eq_ignore_ascii_case("none") {
+                ThinkingMode::Off
+            } else {
+                ThinkingMode::Effort(ReasoningEffort::parse(label)?)
+            };
+            Some((mode, text.to_string()))
+        });
         return Some(ReasoningSupport {
             // An offered `"none"` is the off switch, not a rung — and
             // omitting the parameter is always allowed here besides.
             can_disable: true,
             efforts,
-            default_effort: record
-                .get("default_reasoning_level")
-                .and_then(serde_json::Value::as_str)
-                .and_then(ReasoningEffort::parse),
+            default_effort: default_level(record.get("default_reasoning_level")),
+            descriptions: Some(LevelDescriptions::new(described)),
+        });
+    }
+    // xAI's `capabilities.reasoning_effort` (`docs/xai.md`) — the third
+    // provider after Copilot and ChatGPT to publish the **exact** rungs a
+    // model takes, on both its listings, beside the model's own
+    // `default_reasoning_effort`. A listed `"none"` is the off switch, and
+    // only a listed one: xAI answers `none` with a 400 on a model whose list
+    // does not name it, since that model's reasoning is mandatory.
+    if let Some(levels) = record
+        .get("capabilities")
+        .and_then(|caps| caps.get("reasoning_effort"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let labels: Vec<&str> = levels
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        let (efforts, offers_none) = listed_efforts(&labels);
+        if efforts.is_empty() {
+            return None;
+        }
+        return Some(ReasoningSupport {
+            efforts,
+            can_disable: offers_none,
+            default_effort: default_level(
+                record
+                    .get("capabilities")
+                    .and_then(|caps| caps.get("default_reasoning_effort")),
+            ),
+            descriptions: Some(LevelDescriptions::NONE),
         });
     }
     // A gateway's flat `capabilities` (OmniRoute's). Its `effort_tiers` is the
@@ -614,14 +701,31 @@ fn reasoning_support_of(record: &serde_json::Value) -> Option<ReasoningSupport> 
     if !flag("supportsReasoning") {
         return None;
     }
+    // Venice names each effort-capable model's exact ladder and the level it
+    // starts at (`reasoningEffortOptions`, `defaultReasoningEffort`), its
+    // `"none"` the off switch rather than a rung; a model with effort
+    // support and no list keeps the standard trio (docs/reasoning.md).
+    let listed: Vec<&str> = capabilities
+        .get("reasoningEffortOptions")
+        .and_then(serde_json::Value::as_array)
+        .map(|list| list.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    let (options, _) = listed_efforts(&listed);
+    let efforts = if !flag("supportsReasoningEffort") {
+        Vec::new()
+    } else if options.is_empty() {
+        DEFAULT_EFFORTS.to_vec()
+    } else {
+        options
+    };
     Some(ReasoningSupport {
-        efforts: if flag("supportsReasoningEffort") {
-            DEFAULT_EFFORTS.to_vec()
-        } else {
-            Vec::new()
-        },
+        efforts,
+        // The off switch Venice honours is `disable_thinking`, which the
+        // payload builder sends for Off whatever the list says
+        // (docs/reasoning.md *The Venice quirk*).
         can_disable: true,
-        default_effort: None,
+        default_effort: default_level(capabilities.get("defaultReasoningEffort")),
+        descriptions: Some(LevelDescriptions::NONE),
     })
 }
 
@@ -797,18 +901,30 @@ const DEFAULT_EFFECTIVE_CONTEXT_PERCENT: u64 = 95;
 /// per-record client-version gate has moved past what
 /// [`chatgpt::CLIENT_VERSION`] claims. Both are actionable, and both used to
 /// arrive as a provider that simply contributed no rows to the `/model`
-/// picker — a silence that reads like the fetch never happened.
+/// picker — a silence that reads like the fetch never happened. An xAI
+/// sign-in's empty listing is the same silence, about its Grok plan.
 ///
 /// [`chatgpt::CLIENT_VERSION`]: super::chatgpt::CLIENT_VERSION
 ///
 /// # Errors
-/// An empty ChatGPT catalog becomes an [`LlmError`] naming both causes.
+/// An empty ChatGPT or xAI sign-in catalog becomes an [`LlmError`] naming
+/// the likely cause.
 fn catalog_or_error(models: Vec<ModelEntry>, auth: super::AuthScheme) -> Result<Vec<ModelEntry>> {
     if models.is_empty() && auth == super::AuthScheme::ChatGptCodex {
         return Err(LlmError::Api {
             status: 200,
             body: "the account listed no models — its ChatGPT plan may not include Codex, \
                    or this client is too old for the models it serves"
+                .to_string(),
+        });
+    }
+    // The same silence on an xAI sign-in: the listing authenticated, so an
+    // empty one is the account (`docs/xai.md` *What `/model` lists*).
+    if models.is_empty() && auth == super::AuthScheme::XaiGrok {
+        return Err(LlmError::Api {
+            status: 200,
+            body: "the account listed no models — its Grok plan may not include API access \
+                   through the sign-in, which xAI limits to some SuperGrok tiers"
                 .to_string(),
         });
     }
@@ -940,6 +1056,32 @@ pub fn fetch_models(cfg: &ModelConfig, cancel: &CancelToken) -> Result<Vec<Model
             .map_err(|e| LlmError::Http(e.to_string()))?;
         Ok(body)
     };
+    // xAI's API splits a model's facts across two listings (`docs/xai.md`
+    // *What `/model` lists*): `/language-models` for the rows — the chat
+    // models alone, with their modalities and ladders — and `/models` for
+    // each one's window. A sign-in's refusal is worded as a turn's is.
+    if super::xai::serves(cfg) {
+        let base = auth
+            .base
+            .as_deref()
+            .unwrap_or(&cfg.api_model_base)
+            .trim_end_matches('/');
+        let languages = get(&format!("{base}/language-models"));
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+        let listed = get(&format!("{base}/models"));
+        let models =
+            xai_catalog(languages, listed, &cfg.provider_id).map_err(|error| match error {
+                LlmError::Api { status, body } if cfg.auth == super::AuthScheme::XaiGrok => {
+                    let body =
+                        super::xai::advise(status, &body, cfg.api_key.as_deref()).unwrap_or(body);
+                    LlmError::Api { status, body }
+                }
+                other => other,
+            })?;
+        return catalog_or_error(models, cfg.auth);
+    }
     // A listing of its own that the server does not have stands down for the
     // chat base's `/models`, which every chat-completions server answers
     // (`docs/local-models.md`): a server answers such a path 404 — or, as
@@ -962,6 +1104,45 @@ pub fn fetch_models(cfg: &ModelConfig, cancel: &CancelToken) -> Result<Vec<Model
         return ollama_catalog(&client, cfg, &auth, &base, &body, cancel);
     }
     catalog_or_error(parse_models(&body, &cfg.provider_id)?, cfg.auth)
+}
+
+/// An xAI catalog out of its two listings' answers (`docs/xai.md` *What
+/// `/model` lists*): the rows are `/language-models`' — each borrowing the
+/// window, and a ladder it lacks, from the `/models` record of the same id —
+/// so an image or video model `/models` also lists is no row. Not having
+/// `/models` costs only the windows. A server that answers no
+/// `/language-models` (a 404, or a body that is no listing) is listed from
+/// `/models` alone, the OpenAI-compatible list every route to xAI serves.
+///
+/// # Errors
+/// `/language-models`' own failure; or, where that listing is not served,
+/// `/models`' failure or a body it cannot read.
+fn xai_catalog(
+    languages: Result<String>,
+    listed: Result<String>,
+    provider: &str,
+) -> Result<Vec<ModelEntry>> {
+    let rows = match languages {
+        Ok(body) if is_listing(&body) => parse_models(&body, provider)?,
+        Ok(_) | Err(LlmError::Api { status: 404, .. }) => return parse_models(&listed?, provider),
+        Err(error) => return Err(error),
+    };
+    let Ok(listed) = listed else {
+        return Ok(rows);
+    };
+    let facts = parse_models(&listed, provider).unwrap_or_default();
+    Ok(rows
+        .into_iter()
+        .map(|mut row| {
+            if let Some(record) = facts.iter().find(|record| record.id == row.id) {
+                row.context = row.context.or(record.context);
+                if row.reasoning.is_none() {
+                    row.reasoning.clone_from(&record.reasoning);
+                }
+            }
+            row
+        })
+        .collect())
 }
 
 /// The Cloud Code catalog for `cfg`'s account (boundary — real HTTP): the
@@ -1078,6 +1259,7 @@ fn clinepass_entry(
                 efforts: DEFAULT_EFFORTS.to_vec(),
                 can_disable: true,
                 default_effort: None,
+                descriptions: Some(LevelDescriptions::NONE),
             }),
             vision: Some(false),
             context: Some(CLINEPASS_DEFAULT_CONTEXT),
@@ -1779,7 +1961,139 @@ mod tests {
             ]
         );
         assert!(support.can_disable, "omitting the parameter is allowed");
-        assert_eq!(support.default_effort, Some(ReasoningEffort::Low));
+        assert_eq!(
+            support.default_effort,
+            Some(ThinkingMode::Effort(ReasoningEffort::Low))
+        );
+    }
+
+    #[test]
+    fn a_chatgpt_default_of_none_starts_the_model_without_thinking() {
+        let models = chatgpt_catalog(
+            r#"{"slug":"m","default_reasoning_level":"none",
+                "supported_reasoning_levels":[{"effort":"none"},{"effort":"low"},{"effort":"medium"}]}"#,
+        );
+        let support = models[0].reasoning.clone().expect("reasoning-capable");
+        assert_eq!(support.default_effort, Some(ThinkingMode::Off));
+        assert_eq!(support.default_mode(), ThinkingMode::Off);
+    }
+
+    #[test]
+    fn a_chatgpt_records_level_descriptions_are_kept_per_mode() {
+        // The one listing that says what a level is for (docs/effort.md):
+        // every entry is `{effort, description}`, and the `/effort` page
+        // shows those words rather than its own. A listed `none` is the off
+        // switch, so its line describes `Off`.
+        use crate::llm::reasoning::{LevelDescriptions, ThinkingMode};
+        let models = chatgpt_catalog(
+            r#"{"slug":"gpt-5.5","default_reasoning_level":"medium",
+                "supported_reasoning_levels":[
+                    {"effort":"none","description":"No reasoning"},
+                    {"effort":"low","description":"Fast responses with lighter reasoning"},
+                    {"effort":"medium","description":"Balances speed and reasoning depth for everyday tasks"},
+                    {"effort":"high","description":"Greater reasoning depth for complex problems"},
+                    {"effort":"xhigh"},
+                    {"effort":"max","description":"  "}]}"#,
+        );
+        let support = models[0].reasoning.clone().expect("reasoning-capable");
+        let low = ThinkingMode::Effort(ReasoningEffort::Low);
+        let medium = ThinkingMode::Effort(ReasoningEffort::Medium);
+        let high = ThinkingMode::Effort(ReasoningEffort::High);
+        let xhigh = ThinkingMode::Effort(ReasoningEffort::XHigh);
+        let max = ThinkingMode::Effort(ReasoningEffort::Max);
+        assert_eq!(
+            support.descriptions,
+            Some(LevelDescriptions::new([
+                (ThinkingMode::Off, "No reasoning".to_string()),
+                (low, "Fast responses with lighter reasoning".to_string()),
+                (
+                    medium,
+                    "Balances speed and reasoning depth for everyday tasks".to_string()
+                ),
+                (
+                    high,
+                    "Greater reasoning depth for complex problems".to_string()
+                ),
+            ]))
+        );
+        assert_eq!(
+            support.describe(high),
+            "Greater reasoning depth for complex problems"
+        );
+        assert_eq!(support.describe(ThinkingMode::Off), "No reasoning");
+        // An entry with no description, or a blank one, is a level the
+        // record offers and does not describe: the built-in line stands in.
+        assert_eq!(support.describe(xhigh), xhigh.description());
+        assert_eq!(support.describe(max), max.description());
+        // The record's own default is where a fresh pick starts.
+        assert_eq!(support.default_mode(), medium);
+    }
+
+    #[test]
+    fn a_chatgpt_ladder_that_describes_nothing_says_so() {
+        // Bare strings, as some fixtures list them: a record that was read
+        // and described no level — never the "not known yet" of a file from
+        // before descriptions were kept.
+        use crate::llm::reasoning::LevelDescriptions;
+        let models = chatgpt_catalog(r#"{"slug":"m","supported_reasoning_levels":["high","low"]}"#);
+        assert_eq!(
+            models[0].reasoning.clone().unwrap().descriptions,
+            Some(LevelDescriptions::NONE)
+        );
+    }
+
+    #[test]
+    fn every_parsed_ladder_says_whether_its_record_described_the_levels() {
+        // A parsed record always answers the question (`Some`), whichever
+        // provider's shape it is — an unanswered one would have the startup
+        // probe ask again at every launch (docs/effort.md *An older file
+        // learns them once*). Only the ChatGPT backend's has anything to say.
+        use crate::llm::reasoning::LevelDescriptions;
+        let bodies = [
+            // OpenRouter's `reasoning` object, as its live listing sends it.
+            r#"{"data":[{"id":"m","reasoning":{"mandatory":false,"default_enabled":false,
+                "supported_efforts":["high","medium","low","none"],"default_effort":"medium"}}]}"#
+                .to_string(),
+            // OpenRouter's `supported_parameters`, with no object.
+            r#"{"data":[{"id":"m","supported_parameters":["reasoning","tools"]}]}"#.to_string(),
+            // GitHub Copilot's exact ladder, and its budgeted reasoner.
+            r#"{"data":[{"id":"m","capabilities":{"type":"chat",
+                "supports":{"reasoning_effort":["low","high"]}}}]}"#
+                .to_string(),
+            r#"{"data":[{"id":"m","capabilities":{"type":"chat",
+                "supports":{"max_thinking_budget":32000}}}]}"#
+                .to_string(),
+            // Anthropic's `{supported}` leaves.
+            anthropic_record(
+                r#""image_input":{"supported":true},"thinking":{"supported":true},
+                   "effort":{"supported":true,"low":{"supported":true},"high":{"supported":true}}"#,
+            ),
+            // xAI's `capabilities.reasoning_effort`.
+            r#"{"data":[{"id":"m","capabilities":{"reasoning_effort":["low","high"],
+                "default_reasoning_effort":"high"}}]}"#
+                .to_string(),
+            // A gateway's flat `effort_tiers`.
+            gateway_record(
+                r#""thinking":true,"effort_tiers":["low","medium","high"]"#,
+                "",
+            ),
+            // Venice's capability booleans.
+            r#"{"data":[{"id":"m","model_spec":{"capabilities":{"supportsReasoning":true,
+                "supportsReasoningEffort":true}}}]}"#
+                .to_string(),
+        ];
+        for body in bodies {
+            let models = parse_models(&body, "p").expect("a listing");
+            let support = models[0]
+                .reasoning
+                .clone()
+                .unwrap_or_else(|| panic!("a reasoner: {body}"));
+            assert_eq!(
+                support.descriptions,
+                Some(LevelDescriptions::NONE),
+                "read, and described nothing: {body}"
+            );
+        }
     }
 
     #[test]
@@ -1913,6 +2227,12 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // An xAI sign-in's silence names the subscription.
+        let shown = catalog_or_error(Vec::new(), super::super::AuthScheme::XaiGrok)
+            .expect_err("empty is an error here")
+            .to_string();
+        assert!(shown.contains("no models"), "{shown}");
+        assert!(shown.contains("SuperGrok"), "{shown}");
     }
 
     #[test]
@@ -2204,7 +2524,10 @@ mod tests {
             "canonically ordered regardless of the wire order"
         );
         assert!(support.can_disable);
-        assert_eq!(support.default_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            support.default_effort,
+            Some(ThinkingMode::Effort(ReasoningEffort::Medium))
+        );
     }
 
     #[test]
@@ -2262,7 +2585,74 @@ mod tests {
             ]
         );
         assert!(support.can_disable);
-        assert_eq!(support.default_effort, None);
+        // `default_enabled: false`: the model does not think unless asked,
+        // which is where it starts (docs/effort.md *The default*).
+        assert_eq!(support.default_effort, Some(ThinkingMode::Off));
+    }
+
+    #[test]
+    fn an_openrouter_model_that_does_not_think_by_default_starts_off() {
+        // `default_enabled: false` is OpenRouter saying the model does not
+        // reason unless the request asks (anthropic/claude-opus-4.8's live
+        // record); its `default_effort` is only the level it reasons at once
+        // asked. So the API's own default is Off.
+        let body = r#"{"data":[{
+            "id":"anthropic/claude-opus-4.8",
+            "reasoning":{"mandatory":false,"default_enabled":false,
+                         "supported_efforts":["max","xhigh","high","medium","low","none"],
+                         "default_effort":"high"}
+        }]}"#;
+        let support = parse_models(body, "openrouter").unwrap()[0]
+            .reasoning
+            .clone()
+            .unwrap();
+        assert_eq!(support.default_effort, Some(ThinkingMode::Off));
+        assert_eq!(support.default_mode(), ThinkingMode::Off);
+        // `default_enabled: true` leaves the named effort the default.
+        let on = body.replace(r#""default_enabled":false"#, r#""default_enabled":true"#);
+        let support = parse_models(&on, "openrouter").unwrap()[0]
+            .reasoning
+            .clone()
+            .unwrap();
+        assert_eq!(
+            support.default_mode(),
+            ThinkingMode::Effort(ReasoningEffort::High)
+        );
+    }
+
+    #[test]
+    fn a_model_that_cannot_stop_thinking_keeps_its_named_effort_as_the_default() {
+        // Off is no default for a reasoner that cannot be turned off, so the
+        // effort the record names stands rather than being thrown away.
+        let body = r#"{"data":[{
+            "id":"vendor/always",
+            "reasoning":{"mandatory":true,"default_enabled":false,
+                         "supported_efforts":["high","medium","low"],"default_effort":"high"}
+        }]}"#;
+        let support = parse_models(body, "openrouter").unwrap()[0]
+            .reasoning
+            .clone()
+            .unwrap();
+        assert!(!support.can_disable);
+        assert_eq!(
+            support.default_mode(),
+            ThinkingMode::Effort(ReasoningEffort::High)
+        );
+    }
+
+    #[test]
+    fn an_openrouter_default_effort_of_none_is_off() {
+        // OpenRouter's `default_effort` may be `none` (its documented enum);
+        // on a model that can stop thinking that is where it starts.
+        let body = r#"{"data":[{
+            "id":"vendor/hybrid",
+            "reasoning":{"mandatory":false,"supported_efforts":["low","high","none"],"default_effort":"none"}
+        }]}"#;
+        let support = parse_models(body, "openrouter").unwrap()[0]
+            .reasoning
+            .clone()
+            .unwrap();
+        assert_eq!(support.default_mode(), ThinkingMode::Off);
     }
 
     #[test]
@@ -2308,6 +2698,88 @@ mod tests {
         assert!(claude.efforts.is_empty());
         assert!(claude.can_disable);
         assert!(by_id("plain").reasoning.is_none());
+    }
+
+    #[test]
+    fn venice_lists_each_models_own_levels_and_default() {
+        // Venice's live records name the exact ladder and the level the
+        // model starts at — `reasoningEffortOptions` and
+        // `defaultReasoningEffort` on every one of its 101 effort-capable
+        // models, November 2026, 64 of them a ladder other than low, medium
+        // and high (docs/reasoning.md). Its `"none"` is the off switch, not
+        // a rung.
+        let body = r#"{"data":[
+            {"id":"claude-fable-5-2","model_spec":{"capabilities":{"supportsReasoning":true,
+                "supportsReasoningEffort":true,"reasoningEffortOptions":["low","medium","high","xhigh","max"],
+                "defaultReasoningEffort":"high"}}},
+            {"id":"kimi-k3-1-pro","model_spec":{"capabilities":{"supportsReasoning":true,
+                "supportsReasoningEffort":true,"reasoningEffortOptions":["none","low","high","max"],
+                "defaultReasoningEffort":"max"}}}
+        ]}"#;
+        let models = parse_models(body, "a0_venice").unwrap();
+        let by_id = |id: &str| {
+            models
+                .iter()
+                .find(|m| m.id == id)
+                .and_then(|m| m.reasoning.clone())
+                .expect("a reasoner")
+        };
+        let fable = by_id("claude-fable-5-2");
+        assert_eq!(
+            fable.efforts,
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::XHigh,
+                ReasoningEffort::Max,
+            ]
+        );
+        assert_eq!(
+            fable.default_mode(),
+            ThinkingMode::Effort(ReasoningEffort::High)
+        );
+        let kimi = by_id("kimi-k3-1-pro");
+        assert_eq!(
+            kimi.efforts,
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max
+            ],
+            "no medium, which the model does not list"
+        );
+        // Venice's off switch is `disable_thinking`, sent for Off whatever
+        // the list says (docs/reasoning.md *The Venice quirk*).
+        assert!(kimi.can_disable);
+        assert_eq!(
+            kimi.default_mode(),
+            ThinkingMode::Effort(ReasoningEffort::Max)
+        );
+    }
+
+    #[test]
+    fn a_venice_list_only_counts_where_the_model_takes_an_effort() {
+        // Without `supportsReasoningEffort` the model is an on/off reasoner
+        // whatever else the record lists, and an empty list keeps the trio.
+        let body = r#"{"data":[
+            {"id":"onoff","model_spec":{"capabilities":{"supportsReasoning":true,
+                "supportsReasoningEffort":false,"reasoningEffortOptions":["low","high"]}}},
+            {"id":"empty","model_spec":{"capabilities":{"supportsReasoning":true,
+                "supportsReasoningEffort":true,"reasoningEffortOptions":[]}}}
+        ]}"#;
+        let models = parse_models(body, "a0_venice").unwrap();
+        let by_id = |id: &str| {
+            models
+                .iter()
+                .find(|m| m.id == id)
+                .and_then(|m| m.reasoning.clone())
+                .unwrap()
+        };
+        let onoff = by_id("onoff");
+        assert!(onoff.efforts.is_empty());
+        assert_eq!(onoff.default_mode(), ThinkingMode::On);
+        assert_eq!(by_id("empty").efforts, DEFAULT_EFFORTS.to_vec());
     }
 
     #[test]
@@ -2510,7 +2982,13 @@ mod tests {
         assert_eq!(qwen.display_name, "cline-pass/qwen3.8-max");
         assert_eq!(qwen.context, Some(CLINEPASS_DEFAULT_CONTEXT));
         assert_eq!(qwen.vision, Some(false));
-        assert!(qwen.reasoning.is_some());
+        // …a ladder that is assumed, and so describes nothing — which is
+        // still an answer, not the "not known yet" the startup probe would
+        // keep asking about (docs/effort.md).
+        assert_eq!(
+            qwen.reasoning.as_ref().and_then(|r| r.descriptions.clone()),
+            Some(LevelDescriptions::NONE)
+        );
     }
 
     #[test]
@@ -2824,5 +3302,220 @@ mod tests {
         let err = fetch_models(&cfg, &CancelToken::new()).unwrap_err();
         assert!(matches!(err, LlmError::Api { status: 404, .. }), "{err:?}");
         assert_eq!(*seen.lock().unwrap(), ["/v1/models"]);
+    }
+
+    #[test]
+    fn an_xai_effort_list_is_the_thinking_ladder_itself() {
+        // xAI's `/v1/models` and `/v1/language-models` both name the exact
+        // levels a model takes under `capabilities` (`docs/xai.md`), so
+        // Ctrl+T cycles what the API accepts — and the model's own default
+        // is kept. Without `"none"` in the list the model cannot stop
+        // reasoning: xAI answers `none` there with a 400, so Off is no rung.
+        let body = r#"{"data":[{"id":"grok-4.7","object":"model","owned_by":"xai",
+            "context_length":500000,
+            "capabilities":{"reasoning_effort":["low","medium","high","xhigh"],
+                            "default_reasoning_effort":"high"}}],"object":"list"}"#;
+        let models = parse_models(body, "xai_grok").unwrap();
+        let support = models[0].reasoning.clone().expect("a reasoning model");
+        assert_eq!(
+            support.efforts,
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::XHigh
+            ]
+        );
+        assert!(!support.can_disable, "no `none` in the list: no Off");
+        assert_eq!(
+            support.default_effort,
+            Some(ThinkingMode::Effort(ReasoningEffort::High))
+        );
+        assert_eq!(models[0].context, Some(500_000));
+    }
+
+    #[test]
+    fn an_xai_none_effort_is_the_off_switch_rather_than_a_rung() {
+        let body = r#"{"models":[{"id":"grok-4.3","input_modalities":["text","image"],
+            "output_modalities":["text"],
+            "capabilities":{"reasoning_effort":["none","low","medium"],
+                            "default_reasoning_effort":"low"}}]}"#;
+        let models = parse_models(body, "xai_grok").unwrap();
+        let support = models[0].reasoning.clone().expect("a reasoning model");
+        assert_eq!(
+            support.efforts,
+            vec![ReasoningEffort::Low, ReasoningEffort::Medium]
+        );
+        assert!(support.can_disable, "the listed `none` is Off");
+        assert_eq!(
+            support.default_effort,
+            Some(ThinkingMode::Effort(ReasoningEffort::Low))
+        );
+        assert_eq!(models[0].vision, Some(true), "`input_modalities` decides");
+    }
+
+    #[test]
+    fn an_xai_default_of_none_starts_the_model_without_thinking() {
+        let body = r#"{"models":[{"id":"grok-4.3",
+            "capabilities":{"reasoning_effort":["none","low","medium"],
+                            "default_reasoning_effort":"none"}}]}"#;
+        let support = parse_models(body, "xai_grok").unwrap()[0]
+            .reasoning
+            .clone()
+            .unwrap();
+        assert_eq!(support.default_mode(), ThinkingMode::Off);
+        // A `none` default on a model whose list has no Off is no default.
+        let mandatory = body.replace(r#""none","low""#, r#""low""#);
+        let support = parse_models(&mandatory, "xai_grok").unwrap()[0]
+            .reasoning
+            .clone()
+            .unwrap();
+        assert!(!support.can_disable);
+        assert_eq!(
+            support.default_mode(),
+            ThinkingMode::Effort(ReasoningEffort::Medium)
+        );
+    }
+
+    /// An xAI sign-in's config listing from the stub at `port`.
+    fn xai_cfg(port: u16) -> ModelConfig {
+        let mut cfg = ModelConfig::fallback();
+        cfg.provider_id = "xai_grok".to_string();
+        cfg.auth = crate::llm::AuthScheme::XaiGrok;
+        cfg.wire_api = crate::llm::WireApi::Responses;
+        cfg.api_base = format!("http://127.0.0.1:{port}/v1");
+        cfg.api_model_base = cfg.api_base.clone();
+        cfg
+    }
+
+    #[test]
+    fn an_xai_catalog_is_its_language_models_with_each_window_from_models() {
+        // xAI splits a model's facts across two listings (`docs/xai.md`):
+        // `/language-models` names the chat models, their modalities and
+        // their ladders, `/models` every model's window — image models
+        // included, which are no row.
+        let (port, seen) = serve(|path| match path {
+            "/v1/language-models" => (
+                "200 OK",
+                r#"{"models":[
+                    {"id":"grok-4.7","input_modalities":["text","image"],"output_modalities":["text"],
+                     "capabilities":{"reasoning_effort":["low","medium","high","xhigh"],
+                                     "default_reasoning_effort":"high"}},
+                    {"id":"grok-4.3","input_modalities":["text"],"output_modalities":["text"],
+                     "capabilities":{"reasoning_effort":["none","low","medium"],
+                                     "default_reasoning_effort":"low"}}]}"#,
+            ),
+            "/v1/models" => (
+                "200 OK",
+                r#"{"object":"list","data":[
+                    {"id":"grok-4.7","object":"model","context_length":500000},
+                    {"id":"grok-4.3","object":"model","context_length":1000000},
+                    {"id":"grok-imagine-image","object":"model","context_length":null}]}"#,
+            ),
+            _ => ("404 Not Found", "{}"),
+        });
+        let models = fetch_models(&xai_cfg(port), &CancelToken::new()).expect("listed");
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["grok-4.3", "grok-4.7"], "the image model is no row");
+        let (light, heavy) = (&models[0], &models[1]);
+        assert_eq!(heavy.context, Some(500_000));
+        assert_eq!(heavy.vision, Some(true));
+        assert_eq!(
+            heavy.reasoning.as_ref().map(|r| r.default_effort),
+            Some(Some(ThinkingMode::Effort(ReasoningEffort::High)))
+        );
+        assert_eq!(light.context, Some(1_000_000));
+        assert_eq!(light.vision, Some(false));
+        assert!(light.reasoning.as_ref().is_some_and(|r| r.can_disable));
+        let mut asked = seen.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(asked, ["/v1/language-models", "/v1/models"]);
+    }
+
+    #[test]
+    fn an_xai_server_without_language_models_is_listed_from_models_alone() {
+        // The OpenAI-compatible list every route to xAI's API serves.
+        let (port, _) = serve(|path| match path {
+            "/v1/models" => (
+                "200 OK",
+                r#"{"data":[{"id":"grok-4.7","context_length":500000,
+                    "capabilities":{"reasoning_effort":["low","high"]}}]}"#,
+            ),
+            _ => (
+                "404 Not Found",
+                r#"{"code":"not-found","error":"Not found"}"#,
+            ),
+        });
+        let models = fetch_models(&xai_cfg(port), &CancelToken::new()).expect("listed");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].context, Some(500_000));
+        assert!(models[0].reasoning.is_some());
+    }
+
+    #[test]
+    fn an_xai_catalog_without_models_loses_only_the_windows() {
+        let (port, _) = serve(|path| match path {
+            "/v1/language-models" => (
+                "200 OK",
+                r#"{"models":[{"id":"grok-4.7","input_modalities":["text","image"]}]}"#,
+            ),
+            _ => ("500 Internal Server Error", r#"{"error":"upstream"}"#),
+        });
+        let models = fetch_models(&xai_cfg(port), &CancelToken::new()).expect("listed");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].context, None, "only the window is lost");
+        assert_eq!(models[0].vision, Some(true));
+    }
+
+    #[test]
+    fn an_xai_sign_in_s_refused_listing_says_what_to_do() {
+        // The listing meets the refusals a turn does, and reads the same.
+        let (port, _) = serve(|_| {
+            (
+                "403 Forbidden",
+                r#"{"code":"The caller does not have permission to execute the specified operation","error":"You have either run out of available resources or do not have an active Grok subscription. Manage subscriptions at https://grok.com"}"#,
+            )
+        });
+        let err = fetch_models(&xai_cfg(port), &CancelToken::new()).unwrap_err();
+        let shown = err.to_string();
+        assert!(shown.contains("no active Grok subscription"), "{shown}");
+        assert!(!shown.contains("\"code\""), "{shown}");
+    }
+
+    #[test]
+    fn an_xai_sign_in_that_lists_no_models_says_why() {
+        // The listing authenticated, so an empty one is the account — a Grok
+        // plan without API access — which a blank picker would not say. A
+        // pasted key's empty list stays an ordinary empty list.
+        let (port, _) = serve(|path| match path {
+            "/v1/language-models" => ("200 OK", r#"{"models":[]}"#),
+            "/v1/models" => ("200 OK", r#"{"object":"list","data":[]}"#),
+            _ => ("404 Not Found", "{}"),
+        });
+        let err = fetch_models(&xai_cfg(port), &CancelToken::new()).unwrap_err();
+        let shown = err.to_string();
+        assert!(shown.contains("no models"), "{shown}");
+        assert!(shown.contains("SuperGrok"), "{shown}");
+        let mut keyed = xai_cfg(port);
+        keyed.auth = crate::llm::AuthScheme::ApiKey;
+        assert!(
+            fetch_models(&keyed, &CancelToken::new())
+                .expect("listed")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_xai_model_with_an_empty_effort_list_takes_no_ladder() {
+        // A model that does not reason names no level, or no list at all.
+        for caps in [
+            r#","capabilities":{"reasoning_effort":[],"default_reasoning_effort":null}"#,
+            r#","capabilities":{}"#,
+            "",
+        ] {
+            let body = format!(r#"{{"data":[{{"id":"grok-4.20-0309-non-reasoning"{caps}}}]}}"#);
+            let models = parse_models(&body, "xai_grok").unwrap();
+            assert_eq!(models[0].reasoning, None, "{caps}");
+        }
     }
 }

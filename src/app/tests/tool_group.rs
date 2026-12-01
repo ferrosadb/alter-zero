@@ -64,15 +64,77 @@ fn a_read_and_a_command_that_only_reads_join_a_group() {
 }
 
 #[test]
+fn a_command_that_is_no_read_joins_a_group_as_a_shell_command() {
+    // `pwd` is no read by `read_kind`, so `pwd && ls -la` is a command too.
+    for command in [
+        "python3 about.py",
+        "rm -rf build",
+        "cargo test",
+        "pwd && ls -la",
+    ] {
+        assert_eq!(
+            group_kind(&resolved("Bash", command, true), &PathDisplay::VERBATIM),
+            Some(GroupKind::Command),
+            "{command}"
+        );
+    }
+}
+
+/// A session tool's call (`docs/bash-tools.md`) as its record keeps it:
+/// display `name`, the header it showed, its verbatim `arguments`.
+fn session_call(name: &str, args: &str, arguments: &str, ok: bool, output: &str) -> ToolCall {
+    let mut app = App::new();
+    app.start_tool(name, args, Some(arguments));
+    app.end_tool(output, ok).expect("a running call")
+}
+
+#[test]
+fn the_session_tools_join_a_group_as_the_steps_they_take() {
+    for (name, arguments, kind) in [
+        (
+            "BashSend",
+            r#"{"session_id":"b1","input":"y<Enter>"}"#,
+            GroupKind::SessionSend,
+        ),
+        ("BashWait", r#"{"session_id":"b1"}"#, GroupKind::SessionWait),
+        ("BashKill", r#"{"session_id":"b1"}"#, GroupKind::SessionKill),
+        ("BashList", "{}", GroupKind::SessionList),
+        // The legacy tool is the step its call does now.
+        (
+            "BashSession",
+            r#"{"session_id":"b1","kill":true}"#,
+            GroupKind::SessionKill,
+        ),
+        (
+            "BashSession",
+            r#"{"session_id":"b1","input":"q"}"#,
+            GroupKind::SessionSend,
+        ),
+        (
+            "BashSession",
+            r#"{"session_id":"b1"}"#,
+            GroupKind::SessionWait,
+        ),
+    ] {
+        let call = session_call(name, "./configure.sh", arguments, true, "Exit code: 0");
+        assert_eq!(
+            group_kind(&call, &PathDisplay::VERBATIM),
+            Some(kind),
+            "{name} {arguments}"
+        );
+    }
+}
+
+#[test]
 fn every_other_call_keeps_its_own_cell() {
     for (name, args) in [
-        ("Bash", "rm -rf build"),
-        ("Bash", "python3 about.py"),
         ("Write", "a.py"),
         ("Edit", "a.py"),
         ("Agent", "explore the repo"),
-        ("BashWait", "b7x2k9m1q"),
-        ("Deepwiki - ask_question (MCP)", "{}"),
+        ("AgentOutput", "a7k2m9x4q"),
+        // A name that only looks like an MCP call's: no ` - ` between a
+        // server and a tool.
+        ("Deepwiki (MCP)", "{}"),
     ] {
         assert_eq!(
             group_kind(&resolved(name, args, true), &PathDisplay::VERBATIM),
@@ -110,6 +172,11 @@ fn a_background_launch_never_joins_a_group() {
     for arguments in [
         r#"{"command":"tail -f server.log","wait":0}"#,
         r#"{"command":"ls -R /","run_in_background":true}"#,
+        // A command that runs something starts in the background the same
+        // three ways.
+        r#"{"command":"npm run dev","wait":0}"#,
+        r#"{"command":"npm run dev","run_in_background":true}"#,
+        r#"{"command":"npm run dev &"}"#,
     ] {
         let mut app = App::new();
         let command = serde_json_command(arguments);
@@ -121,10 +188,14 @@ fn a_background_launch_never_joins_a_group() {
             "{arguments}"
         );
     }
-    assert_eq!(
-        group_kind(&resolved("Bash", "ls &", true), &PathDisplay::VERBATIM),
-        None
-    );
+    // A record without its arguments still says so by its command's `&`.
+    for command in ["ls &", "npm run dev &"] {
+        assert_eq!(
+            group_kind(&resolved("Bash", command, true), &PathDisplay::VERBATIM),
+            None,
+            "{command}"
+        );
+    }
 }
 
 /// The `command` of a bash call's arguments.
@@ -202,6 +273,289 @@ fn a_refused_interrupted_or_backgrounded_read_keeps_its_own_cell() {
         app.background_tool("launched").unwrap()
     };
     assert!(!is_group_member(&backgrounded, &PathDisplay::VERBATIM));
+}
+
+#[test]
+fn a_command_or_session_step_that_ran_stays_in_its_group_whatever_its_exit() {
+    // A test run that fails exits 101; the model read the failure, and the
+    // line counts it (`docs/tool-groups.md` *Failures*).
+    assert!(is_group_member(
+        &resolved("Bash", "cargo test", false),
+        &PathDisplay::VERBATIM
+    ));
+    assert!(is_group_member(
+        &session_call(
+            "BashWait",
+            "cargo build",
+            r#"{"session_id":"b1"}"#,
+            false,
+            "Exit code: 101\nerror"
+        ),
+        &PathDisplay::VERBATIM
+    ));
+}
+
+#[test]
+fn a_refused_or_backgrounded_command_keeps_its_own_cell() {
+    let refused = {
+        let mut app = App::new();
+        app.start_tool("Bash", "rm -rf build", None);
+        app.reject_tool("User rejected rm -rf build", "The user doesn't want to")
+            .unwrap()
+    };
+    assert!(!is_group_member(&refused, &PathDisplay::VERBATIM));
+    let refused_input = {
+        let mut app = App::new();
+        app.start_tool("BashSend", "sudo apt ← hunter2⏎", None);
+        app.reject_tool("User rejected the input", "no").unwrap()
+    };
+    assert!(!is_group_member(&refused_input, &PathDisplay::VERBATIM));
+    let backgrounded = {
+        let mut app = App::new();
+        app.start_tool("Bash", "cargo build", None);
+        app.background_tool("launched").unwrap()
+    };
+    assert!(
+        !is_group_member(&backgrounded, &PathDisplay::VERBATIM),
+        "Ctrl+B left it running: its cell is the process"
+    );
+}
+
+#[test]
+fn the_records_own_reason_decides_whether_a_failed_call_ran() {
+    use crate::stream::ToolErrorKind;
+    // It ran and failed — even with a note the model alone read beside its
+    // report, which the refusal check took for a refusal's longer text.
+    let mut noted = resolved("Bash", "server & curl localhost", false);
+    noted.context_output = Some(format!("Exit code: 7\n{}", crate::llm::tools::REAPED_NOTE));
+    noted.run.error_kind = Some(ToolErrorKind::ToolError);
+    assert!(is_group_member(&noted, &PathDisplay::VERBATIM));
+    // Anything else the record names never ran or never finished.
+    for kind in [
+        ToolErrorKind::TimedOut,
+        ToolErrorKind::Interrupted,
+        ToolErrorKind::Rejected,
+        ToolErrorKind::ClassifierDenied,
+        ToolErrorKind::HookBlocked,
+        ToolErrorKind::ApprovalRequired,
+        ToolErrorKind::ToolCallLimit,
+        ToolErrorKind::BackendError,
+    ] {
+        let mut call = resolved("Bash", "cargo test", false);
+        call.run.error_kind = Some(kind);
+        assert!(!is_group_member(&call, &PathDisplay::VERBATIM), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_group_runs_through_commands_and_session_steps() {
+    let send = HistoryItem::Tool(session_call(
+        "BashSend",
+        "./configure.sh ← y⏎",
+        r#"{"session_id":"b1","input":"y<Enter>"}"#,
+        true,
+        "Exit code: 0\ndone",
+    ));
+    let items = vec![
+        tool("Read", "a.rs"),
+        tool("Bash", "./configure.sh"),
+        send,
+        assistant("Installed."),
+    ];
+    assert_eq!(group_run(&items, &PathDisplay::VERBATIM), Some(3));
+}
+
+#[test]
+fn a_group_counts_every_command_and_each_session_once() {
+    let wait = |id: &str| {
+        session_call(
+            "BashWait",
+            "cargo build",
+            &format!(r#"{{"session_id":"{id}"}}"#),
+            true,
+            "Exit code: 0",
+        )
+    };
+    let calls = [
+        resolved("Bash", "cargo build", true),
+        resolved("Bash", "cargo test", false),
+        session_call(
+            "BashSend",
+            "python3 ← 1⏎",
+            r#"{"session_id":"b1","input":"1<Enter>"}"#,
+            true,
+            "Running (session b1, waiting for input)\n>>>",
+        ),
+        session_call(
+            "BashSend",
+            "python3 ← 2⏎",
+            r#"{"session_id":"b1","input":"2<Enter>"}"#,
+            true,
+            "Running (session b1, waiting for input)\n>>>",
+        ),
+        wait("b1"),
+        wait("b2"),
+        session_call(
+            "BashKill",
+            "npm run dev",
+            r#"{"session_id":"b2"}"#,
+            true,
+            "Stopped (session b2)",
+        ),
+        session_call("BashList", "", "{}", true, "No running sessions."),
+    ];
+    let counts = group_counts(calls.iter(), &[], &PathDisplay::VERBATIM);
+    assert_eq!(
+        counts,
+        GroupCounts {
+            commands: 2,
+            failed: 1,
+            sends: 1,
+            waits: 2,
+            kills: 1,
+            session_lists: 1,
+            ..GroupCounts::default()
+        }
+    );
+    assert!(!counts.is_empty());
+    let listed = [session_call("BashList", "", "{}", true, "x")];
+    assert!(
+        !group_counts(listed.iter(), &[], &PathDisplay::VERBATIM).is_empty(),
+        "a listing of the sessions is something to show"
+    );
+}
+
+#[test]
+fn a_failed_command_counts_once_however_many_of_its_steps_saw_it() {
+    // A long build: `bash` hands it back still running past its wait, two
+    // waits on it, the last of which sees it fail — one failure, the
+    // session's. A command that exited in its own call is one of its own.
+    let calls = [
+        session_call(
+            "Bash",
+            "cargo build",
+            r#"{"command":"cargo build"}"#,
+            true,
+            "Running (session b1)\nCompiling",
+        ),
+        session_call(
+            "BashWait",
+            "cargo build",
+            r#"{"session_id":"b1"}"#,
+            false,
+            "Exit code: 101\nerror",
+        ),
+        session_call(
+            "BashSend",
+            "cargo build ← <C-c>",
+            r#"{"session_id":"b1","input":"<C-c>"}"#,
+            false,
+            "Exit code: 101",
+        ),
+        resolved("Bash", "false", false),
+        // A read's failure is its answer: `grep` found nothing.
+        resolved("Bash", "grep -rn nope .", false),
+    ];
+    let counts = group_counts(calls.iter(), &[], &PathDisplay::VERBATIM);
+    assert_eq!((counts.commands, counts.failed), (2, 2));
+    assert_eq!(counts.searches, 1);
+}
+
+#[test]
+fn a_read_s_late_exit_counts_no_failure_wherever_its_launch_is() {
+    // A search past its `wait`: `bash` hands it back still running, and the
+    // `bashwait` that sees it end reads `grep`'s exit 1 — no match, the same
+    // answer it would have been inside the first call, so no failure.
+    let paths = PathDisplay::VERBATIM;
+    let search = session_call(
+        "Bash",
+        "grep -rn missing .",
+        r#"{"command":"grep -rn missing .","wait":10}"#,
+        true,
+        "Running (session b1)",
+    );
+    let waited = session_call(
+        "BashWait",
+        "grep -rn missing .",
+        r#"{"session_id":"b1"}"#,
+        false,
+        "Exit code: 1",
+    );
+    let history = vec![
+        HistoryItem::Tool(search.clone()),
+        HistoryItem::Tool(waited.clone()),
+    ];
+    let counts = group_counts([&search, &waited], &history, &paths);
+    assert_eq!((counts.searches, counts.waits, counts.failed), (1, 1, 0));
+    // The model said something between the two, so the wait is a group of
+    // its own: its session's launch is found where it is in the conversation.
+    let narrated = vec![
+        HistoryItem::Tool(search),
+        assistant("The search is still running."),
+        HistoryItem::Tool(waited.clone()),
+    ];
+    let alone = group_counts([&waited], &narrated, &paths);
+    assert_eq!((alone.waits, alone.failed), (1, 0));
+    // A command's session is still a command's: a build that failed did.
+    let build = session_call(
+        "Bash",
+        "cargo build",
+        r#"{"command":"cargo build"}"#,
+        true,
+        "Running (session b2)\nCompiling",
+    );
+    let built = session_call(
+        "BashWait",
+        "cargo build",
+        r#"{"session_id":"b2"}"#,
+        false,
+        "Exit code: 101",
+    );
+    let history = vec![
+        HistoryItem::Tool(build),
+        assistant("Still building."),
+        HistoryItem::Tool(built.clone()),
+    ];
+    assert_eq!(group_counts([&built], &history, &paths).failed, 1);
+    // So is a session no call in the conversation started — one from before
+    // a rewind, or a subagent's: nothing says it was a read.
+    assert_eq!(group_counts([&waited], &[], &paths).failed, 1);
+}
+
+#[test]
+fn a_command_s_description_is_cleaned_for_a_one_row_headline() {
+    let described = |description: &str| {
+        let arguments = serde_json::json!({ "command": "pwd", "description": description });
+        session_call("Bash", "pwd", &arguments.to_string(), true, "Exit code: 0")
+    };
+    for (description, headline) in [
+        (
+            "Showing current directory and list its contents",
+            Some("Showing current directory and list its contents"),
+        ),
+        ("  Run the\n  test suite.  ", Some("Run the test suite")),
+        ("Build it…", Some("Build it")),
+        ("Build it...", Some("Build it")),
+        ("Show\u{1b}[31m it\u{7}", Some("Show[31m it")),
+        ("   ", None),
+        ("…", None),
+    ] {
+        assert_eq!(
+            group_description(&described(description)).as_deref(),
+            headline,
+            "{description:?}"
+        );
+    }
+    // Only a `bash` call carries one, and only in its verbatim arguments.
+    assert_eq!(group_description(&resolved("Bash", "pwd", true)), None);
+    let read = session_call(
+        "Read",
+        "a.rs",
+        r#"{"path":"a.rs","description":"Read the file"}"#,
+        true,
+        "1 a",
+    );
+    assert_eq!(group_description(&read), None);
 }
 
 #[test]
@@ -293,7 +647,7 @@ fn a_group_counts_each_file_once_and_every_search_and_listing() {
         resolved("Bash", "rg y", true),
         resolved("Bash", "ls -la", true),
     ];
-    let counts = group_counts(calls.iter(), &PathDisplay::VERBATIM);
+    let counts = group_counts(calls.iter(), &[], &PathDisplay::VERBATIM);
     assert_eq!(
         counts,
         GroupCounts {
@@ -333,6 +687,156 @@ fn a_call_that_is_no_read_closes_the_group_ahead_of_its_own_cell() {
         ToolPlacement::Commit { closed: Some(0..1) }
     );
     assert_eq!(app.tool_group_range(), None, "closed");
+}
+
+#[test]
+fn a_shell_command_and_its_session_steps_are_held_in_the_open_group() {
+    let mut app = App::new();
+    app.start_tool("Read", "a.rs", None);
+    app.end_tool("1 a", true);
+    app.place_resolved_tool();
+    app.start_tool("Bash", "cargo test", Some(r#"{"command":"cargo test"}"#));
+    app.end_tool("Exit code: 101\nFAILED", false);
+    assert_eq!(app.place_resolved_tool(), ToolPlacement::Held);
+    app.start_tool("BashWait", "cargo test", Some(r#"{"session_id":"b1"}"#));
+    app.end_tool("Exit code: 0", true);
+    assert_eq!(app.place_resolved_tool(), ToolPlacement::Held);
+    assert_eq!(app.tool_group_range(), Some(0..3), "one group, three calls");
+}
+
+#[test]
+fn a_background_launch_closes_the_group_ahead_of_its_own_cell() {
+    let mut app = App::new();
+    app.start_tool("Bash", "cargo build", Some(r#"{"command":"cargo build"}"#));
+    app.end_tool("Exit code: 0", true);
+    app.place_resolved_tool();
+    app.start_tool(
+        "Bash",
+        "npm run dev",
+        Some(r#"{"command":"npm run dev","wait":0}"#),
+    );
+    app.background_tool("launched");
+    assert_eq!(
+        app.place_resolved_tool(),
+        ToolPlacement::Commit { closed: Some(0..1) }
+    );
+}
+
+/// An App with a `bash` launch of `./configure.sh`, described `description`,
+/// resolved at its first prompt in session `b1` and held in the open group.
+fn wizard_launched(description: &str) -> App {
+    let mut app = App::new();
+    app.begin_stream();
+    let arguments = serde_json::json!({ "command": "./configure.sh", "description": description });
+    app.start_tool("Bash", "./configure.sh", Some(&arguments.to_string()));
+    app.end_tool(
+        "Running (session b1, waiting for input)\nProject name:",
+        true,
+    );
+    assert_eq!(app.place_resolved_tool(), ToolPlacement::Held);
+    app
+}
+
+#[test]
+fn a_described_command_on_the_hint_row_is_the_group_s_headline() {
+    let app = wizard_launched("Run the setup wizard.");
+    assert_eq!(
+        app.group_headline(true).as_deref(),
+        Some("Run the setup wizard")
+    );
+    // A command with none keeps the clauses.
+    let mut app = App::new();
+    app.begin_stream();
+    app.start_tool("Bash", "make", Some(r#"{"command":"make"}"#));
+    app.end_tool("Exit code: 0", true);
+    app.place_resolved_tool();
+    assert_eq!(app.group_headline(true), None);
+}
+
+#[test]
+fn a_read_keeps_the_clauses_even_when_it_was_described() {
+    // Its clause and its row already say what it does.
+    let mut app = App::new();
+    app.begin_stream();
+    app.start_tool(
+        "Bash",
+        "grep -rn todo .",
+        Some(r#"{"command":"grep -rn todo .","description":"Find the TODOs"}"#),
+    );
+    app.end_tool("Exit code: 0\n./a.rs:1: todo", true);
+    app.place_resolved_tool();
+    assert_eq!(app.group_headline(true), None);
+}
+
+#[test]
+fn a_session_step_takes_the_description_of_the_launch_that_started_it() {
+    let mut app = wizard_launched("Run the setup wizard");
+    app.start_tool(
+        "BashSend",
+        "./configure.sh ← demo⏎",
+        Some(r#"{"session_id":"b1","input":"demo<Enter>"}"#),
+    );
+    // Running, it is the row's newest value; the launch is held.
+    app.advance_group_hint(std::time::Duration::ZERO);
+    app.advance_group_hint(GROUP_HINT_HOLD);
+    assert_eq!(
+        app.group_hint(true).map(|item| item.target().to_string()),
+        Some("./configure.sh ← demo⏎".to_string())
+    );
+    assert_eq!(
+        app.group_headline(true).as_deref(),
+        Some("Run the setup wizard")
+    );
+    // A step on a session the group did not start has no launch to borrow.
+    let mut app = App::new();
+    app.begin_stream();
+    app.start_tool("BashWait", "cargo build", Some(r#"{"session_id":"b9"}"#));
+    app.end_tool("Exit code: 0", true);
+    app.place_resolved_tool();
+    assert_eq!(app.group_headline(true), None);
+}
+
+/// [`wizard_launched`]'s App with a `name` step on its session `b1` resolved
+/// with `output` and held — the row's newest value once a hold has passed.
+fn stepped(description: &str, name: &str, arguments: &str, output: &str) -> App {
+    let mut app = wizard_launched(description);
+    app.advance_group_hint(std::time::Duration::ZERO);
+    app.start_tool(name, "npm run dev", Some(arguments));
+    app.end_tool(output, true);
+    assert_eq!(app.place_resolved_tool(), ToolPlacement::Held);
+    app.advance_group_hint(GROUP_HINT_HOLD);
+    app
+}
+
+#[test]
+fn a_wait_borrows_the_launch_s_description_and_a_stop_never_does() {
+    // A wait goes on with what the launch started; a stop ends it, so the
+    // launch's "Start the dev server" over `$ npm run dev (stopped)` would
+    // say the opposite of what happened.
+    let waited = stepped(
+        "Start the dev server",
+        "BashWait",
+        r#"{"session_id":"b1"}"#,
+        "Running (session b1)\nready",
+    );
+    assert_eq!(
+        waited.group_headline(true).as_deref(),
+        Some("Start the dev server")
+    );
+    let stopped = stepped(
+        "Start the dev server",
+        "BashKill",
+        r#"{"session_id":"b1"}"#,
+        "Stopped (session b1)",
+    );
+    assert_eq!(
+        stopped
+            .group_hint(true)
+            .map(|item| item.target().to_string()),
+        Some("npm run dev".to_string()),
+        "the stop is the row's value"
+    );
+    assert_eq!(stopped.group_headline(true), None);
 }
 
 #[test]
@@ -420,7 +924,7 @@ fn a_group_counts_its_scratchpad_edits_and_their_lines() {
         resolved_with("Write", &pad_file("guess.py"), true, "Wrote 55 lines to x"),
         resolved_with("Edit", &pad_file("guess.py"), true, "Updated x (+2 -1)"),
     ];
-    let counts = group_counts(calls.iter(), &paths);
+    let counts = group_counts(calls.iter(), &[], &paths);
     assert_eq!((counts.reads, counts.edits), (1, 2));
     assert_eq!(
         counts.lines,
@@ -469,7 +973,7 @@ fn an_unresolved_write_counts_the_content_it_carries() {
     app.start_tool(
         "Write",
         &pad_file("x.py"),
-        Some(r#"{"path":"/tmp/alter-zero-0/s1/scratchpad/x.py","content":"a\nb\nc\n"}"#),
+        Some(r#"{"file_path":"/tmp/alter-zero-0/s1/scratchpad/x.py","content":"a\nb\nc\n"}"#),
     );
     let queued = app.tool_queue().front().expect("running").clone();
     assert_eq!(
@@ -519,7 +1023,7 @@ fn a_streaming_write_ends_the_group_only_once_its_path_is_no_scratch_work() {
     let mut app = App::new();
     app.set_path_display(pad_paths());
     app.begin_stream();
-    let arguments = format!(r#"{{"path":"{}","content":"a"#, pad_file("g.py"));
+    let arguments = format!(r#"{{"file_path":"{}","content":"a"#, pad_file("g.py"));
     app.push_tool_call_fragment(&write_piece("write", &arguments));
     assert!(
         !app.draft_ends_group(),
@@ -538,7 +1042,7 @@ fn verbose_output_leaves_a_scratchpad_write_its_own_cell() {
     app.set_path_display(pad_paths());
     app.settings_mut().verbose = true;
     app.begin_stream();
-    let arguments = format!(r#"{{"path":"{}","content":"a"#, pad_file("g.py"));
+    let arguments = format!(r#"{{"file_path":"{}","content":"a"#, pad_file("g.py"));
     app.push_tool_call_fragment(&write_piece("write", &arguments));
     assert_eq!(app.group_drafts().count(), 0);
     assert!(app.group_hint(true).is_none());
@@ -684,7 +1188,7 @@ fn turning_verbose_off_while_a_scratchpad_write_streams_holds_the_reads() {
     app.set_path_display(pad_paths());
     app.push_tool_call_fragment(&write_piece(
         "write",
-        &format!(r#"{{"path":"{}","content":"a"#, pad_file("g.py")),
+        &format!(r#"{{"file_path":"{}","content":"a"#, pad_file("g.py")),
     ));
     cycle_verbose(&mut app);
     assert_eq!(app.tool_group_range(), Some(1..4));
@@ -692,7 +1196,7 @@ fn turning_verbose_off_while_a_scratchpad_write_streams_holds_the_reads() {
     app.set_path_display(pad_paths());
     app.push_tool_call_fragment(&write_piece(
         "write",
-        r#"{"path":"/home/u/c.rs","content":"a"#,
+        r#"{"file_path":"/home/u/c.rs","content":"a"#,
     ));
     cycle_verbose(&mut app);
     assert_eq!(
@@ -877,4 +1381,202 @@ fn verbose_output_shows_no_hint() {
     app.start_tool("Read", "a.rs", None);
     app.advance_group_hint(Duration::from_secs(1));
     assert!(app.group_hint(true).is_none());
+}
+
+// ===== MCP calls (docs/tool-groups.md *MCP calls*) =====
+
+/// The arguments the MCP fixtures send — the raw JSON a call's record keeps
+/// as its summary (`llm::tools::summarize_call`).
+const ASK: &str = r#"{"repoName":"linuztx/flaredantic","question":"What does it do?"}"#;
+
+/// An MCP call as its record keeps it: the display name the loop records
+/// (`{server} - {tool} (MCP)`), its raw arguments as both the summary and
+/// the verbatim arguments.
+fn mcp_call(server: &str, tool: &str, ok: bool, output: &str) -> ToolCall {
+    let mut app = App::new();
+    app.start_tool(&format!("{server} - {tool} (MCP)"), ASK, Some(ASK));
+    app.end_tool(output, ok).expect("a running call")
+}
+
+#[test]
+fn an_mcp_call_joins_a_group_as_a_call_of_its_own_kind() {
+    // Any server's tool, a lookup as much as a write to an issue tracker —
+    // the way any `bash` command joins, not only one that reads.
+    for (server, tool) in [
+        ("deepwiki", "ask_question"),
+        ("linear", "create_issue"),
+        ("plugin:context7:context7", "resolve-library-id"),
+    ] {
+        assert_eq!(
+            group_kind(&mcp_call(server, tool, true, "ok"), &PathDisplay::VERBATIM),
+            Some(GroupKind::Mcp),
+            "{server} - {tool}"
+        );
+    }
+}
+
+#[test]
+fn an_mcp_call_that_ran_stays_in_its_group_whatever_its_outcome() {
+    // The server's own error is an answer the model read, as a command's
+    // exit code is (docs/tool-groups.md *MCP calls*).
+    assert!(is_group_member(
+        &mcp_call("deepwiki", "ask_question", true, "It tunnels."),
+        &PathDisplay::VERBATIM
+    ));
+    let mut failed = mcp_call("deepwiki", "ask_question", false, "Repository not found");
+    assert!(
+        is_group_member(&failed, &PathDisplay::VERBATIM),
+        "a record from before the error kind is read as before"
+    );
+    failed.run.error_kind = Some(crate::stream::ToolErrorKind::ToolError);
+    assert!(is_group_member(&failed, &PathDisplay::VERBATIM));
+}
+
+#[test]
+fn an_mcp_call_that_never_ran_keeps_its_own_cell() {
+    use crate::stream::ToolErrorKind;
+    let refused = {
+        let mut app = App::new();
+        app.start_tool("deepwiki - ask_question (MCP)", ASK, Some(ASK));
+        app.reject_tool(
+            "User rejected Deepwiki - ask_question (MCP)",
+            "The user doesn't want to proceed",
+        )
+        .unwrap()
+    };
+    assert!(
+        !is_group_member(&refused, &PathDisplay::VERBATIM),
+        "a refusal is the user's record"
+    );
+    for kind in [
+        ToolErrorKind::TimedOut,
+        ToolErrorKind::Interrupted,
+        ToolErrorKind::Rejected,
+        ToolErrorKind::ClassifierDenied,
+        ToolErrorKind::HookBlocked,
+        ToolErrorKind::ApprovalRequired,
+        ToolErrorKind::ToolCallLimit,
+        ToolErrorKind::BackendError,
+    ] {
+        let mut call = mcp_call("deepwiki", "ask_question", false, "stopped");
+        call.run.error_kind = Some(kind);
+        assert!(!is_group_member(&call, &PathDisplay::VERBATIM), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_group_runs_through_mcp_calls_and_the_reads_around_them() {
+    let items = vec![
+        tool("Read", "a.rs"),
+        HistoryItem::Tool(mcp_call("deepwiki", "ask_question", true, "It tunnels.")),
+        thought(),
+        tool("Bash", "grep -rn tunnel ."),
+        HistoryItem::Tool(mcp_call(
+            "deepwiki",
+            "read_wiki_structure",
+            true,
+            "1. Overview",
+        )),
+        assistant("Found it."),
+    ];
+    assert_eq!(group_run(&items, &PathDisplay::VERBATIM), Some(5));
+    assert_eq!(
+        group_run(&items[1..], &PathDisplay::VERBATIM),
+        Some(4),
+        "a group can open on an MCP call"
+    );
+}
+
+#[test]
+fn a_group_counts_every_mcp_call_and_each_server_once_in_call_order() {
+    let calls = [
+        mcp_call("deepwiki", "ask_question", true, "It tunnels."),
+        mcp_call("context7", "get-library-docs", true, "docs"),
+        mcp_call("deepwiki", "ask_question", true, "It tunnels."),
+        mcp_call(
+            "deepwiki",
+            "read_wiki_structure",
+            false,
+            "Repository not found",
+        ),
+        resolved("Read", "a.rs", true),
+    ];
+    let counts = group_counts(calls.iter(), &[], &PathDisplay::VERBATIM);
+    assert_eq!(
+        counts,
+        GroupCounts {
+            mcp_calls: 4,
+            mcp_servers: vec!["deepwiki".to_string(), "context7".to_string()],
+            mcp_failed: 1,
+            reads: 1,
+            ..GroupCounts::default()
+        },
+        "every call counts — the same question asked twice was asked twice — \
+         and an MCP failure is no command's"
+    );
+    let lone = [mcp_call("deepwiki", "ask_question", true, "It tunnels.")];
+    assert!(
+        !group_counts(lone.iter(), &[], &PathDisplay::VERBATIM).is_empty(),
+        "a lone MCP call is something to show"
+    );
+}
+
+#[test]
+fn a_resolved_mcp_call_is_held_in_the_open_group() {
+    let mut app = App::new();
+    app.start_tool("Read", "a.rs", None);
+    app.end_tool("1 a", true);
+    app.place_resolved_tool();
+    app.start_tool("deepwiki - ask_question (MCP)", ASK, Some(ASK));
+    app.end_tool("It tunnels.", true);
+    assert_eq!(app.place_resolved_tool(), ToolPlacement::Held);
+    app.start_tool("deepwiki - read_wiki_structure (MCP)", ASK, Some(ASK));
+    app.end_tool("Repository not found", false);
+    assert_eq!(
+        app.place_resolved_tool(),
+        ToolPlacement::Held,
+        "a call that ran and failed joins too"
+    );
+    assert_eq!(app.tool_group_range(), Some(0..3), "one group, three calls");
+}
+
+#[test]
+fn a_refused_mcp_call_closes_the_group_ahead_of_its_own_cell() {
+    let mut app = App::new();
+    app.start_tool("deepwiki - ask_question (MCP)", ASK, Some(ASK));
+    app.end_tool("It tunnels.", true);
+    app.place_resolved_tool();
+    app.start_tool("deepwiki - ask_question (MCP)", ASK, Some(ASK));
+    app.reject_tool(
+        "User rejected Deepwiki - ask_question (MCP)",
+        "The user doesn't want to proceed",
+    );
+    assert_eq!(
+        app.place_resolved_tool(),
+        ToolPlacement::Commit { closed: Some(0..1) }
+    );
+}
+
+#[test]
+fn an_mcp_call_on_the_hint_row_keeps_the_clauses() {
+    // An MCP call carries no description of its own to stand in for them.
+    let mut app = App::new();
+    app.begin_stream();
+    app.start_tool("deepwiki - ask_question (MCP)", ASK, Some(ASK));
+    app.end_tool("It tunnels.", true);
+    app.place_resolved_tool();
+    assert!(app.group_hint(true).is_some(), "the call is on the row");
+    assert_eq!(app.group_headline(true), None);
+}
+
+#[test]
+fn verbose_output_holds_no_mcp_call() {
+    let mut app = App::new();
+    app.settings_mut().verbose = true;
+    app.start_tool("deepwiki - ask_question (MCP)", ASK, Some(ASK));
+    app.end_tool("It tunnels.", true);
+    assert_eq!(
+        app.place_resolved_tool(),
+        ToolPlacement::Commit { closed: None }
+    );
 }

@@ -25,6 +25,10 @@
 //! - [`spawn_telemetry_ping`] — the once-a-day anonymous usage ping
 //!   (`docs/telemetry.md`), fire-and-forget: it reports only success, so the
 //!   loop can record the day, and a dead collector costs the user nothing.
+//! - [`spawn_background_compaction`] — one background summary of the
+//!   conversation, written while the agent keeps working
+//!   (`docs/background-compaction.md`): it drains the summarizer's own
+//!   stream and answers with the summary.
 //! - [`spawn_transcript_worker`] — the Ctrl+O transcript's rows for every
 //!   item the conversation commits (`docs/input-latency.md`), the one worker
 //!   that lives as long as the session: a whole file through the grammar is
@@ -165,8 +169,9 @@ pub(crate) fn spawn_server_test(
 /// GitHub's device code (`docs/copilot.md`), OpenAI's browser PKCE or its
 /// device code (`docs/chatgpt.md` — the one scheme offering two, so its
 /// `kind` is what the user picked on the method choice), Anthropic's browser
-/// PKCE (`docs/claude.md`), Cline's WorkOS device code (`docs/cline.md`), or
-/// Google's browser PKCE for Antigravity (`docs/antigravity.md`) — the one
+/// PKCE (`docs/claude.md`), Cline's WorkOS device code (`docs/cline.md`), the
+/// device code Grok's own CLI runs for xAI (`docs/xai.md`), or Google's
+/// browser PKCE for Antigravity (`docs/antigravity.md`) — the one
 /// sign-in that also sets the account up, on `base`, the provider's own host.
 /// All report on the same two messages, because every page is the same page
 /// — something to show, then a wait.
@@ -190,6 +195,7 @@ pub(crate) fn spawn_signin(
         (AuthScheme::ChatGptCodex, SigninKind::BrowserLink) => spawn_chatgpt_login(cancel, tx),
         (AuthScheme::AnthropicConsole, _) => spawn_claude_login(cancel, tx),
         (AuthScheme::ClineAccount, _) => spawn_cline_login(cancel, tx),
+        (AuthScheme::XaiGrok, _) => spawn_xai_login(cancel, tx),
         (AuthScheme::GoogleAntigravity, _) => spawn_antigravity_login(base, cancel, tx),
         (AuthScheme::GithubCopilot, _) => spawn_copilot_login(cancel, tx),
         // A pasted key has nothing to sign in to. `start_device_login`
@@ -274,6 +280,39 @@ fn spawn_cline_login(cancel: CancelToken, tx: tokio::sync::mpsc::UnboundedSender
             // other two sign-ins: *whose* account this is is what the
             // confirmation leaves open.
             .map(|signed_in| (signed_in.refresh_token, signed_in.email))
+            .map_err(|e| e.to_string());
+        if !cancel.is_cancelled() {
+            let _ = tx.send(DeviceEvent::Done(result));
+        }
+    });
+}
+
+/// Run the xAI device-code sign-in: ask for a code, publish it with the page
+/// to approve it at — the prefilled one, so a click is the whole step — then
+/// poll until the user approves it there. See `docs/xai.md`.
+fn spawn_xai_login(cancel: CancelToken, tx: tokio::sync::mpsc::UnboundedSender<DeviceEvent>) {
+    std::thread::spawn(move || {
+        let device = match llm::xai::request_device_code() {
+            Ok(device) => device,
+            Err(e) => {
+                let _ = tx.send(DeviceEvent::Done(Err(e.to_string())));
+                return;
+            }
+        };
+        if tx
+            .send(DeviceEvent::Code {
+                verification_uri: device.verification_link().to_string(),
+                user_code: device.user_code().to_string(),
+                expires_at: std::time::Instant::now() + device.lifetime(),
+            })
+            .is_err()
+        {
+            return;
+        }
+        let result = llm::xai::await_approval(&device, &cancel)
+            // The account rides back with the token: *whose* account this is
+            // is what a browser approval leaves open.
+            .map(|signed_in| (signed_in.refresh_token, signed_in.account))
             .map_err(|e| e.to_string());
         if !cancel.is_cancelled() {
             let _ = tx.send(DeviceEvent::Done(result));
@@ -496,6 +535,65 @@ pub(crate) fn spawn_update_check(
             let _ = tx.send(latest);
         }
     });
+}
+
+/// A background summary's outcome (`docs/background-compaction.md`): the job
+/// it answers, the summary or why there is none, how long it took to write,
+/// the compact hooks' reports for the cells above its `Context compacted`
+/// line, and the usage frames it was billed.
+#[derive(Debug)]
+pub(crate) struct CompactionDone {
+    pub(crate) id: u64,
+    pub(crate) summary: Result<String, String>,
+    pub(crate) secs: u64,
+    pub(crate) hooks: Vec<(String, alter_zero::hooks::HookReport)>,
+    pub(crate) usage: Vec<alter_zero::stream::TokenUsage>,
+}
+
+/// What a background summary answers when its summarizer went away without
+/// ending its stream — a cancel, or a thread that panicked.
+pub(crate) const SUMMARY_STOPPED: &str = "the summary stopped before it was written";
+
+/// Write background summary `id` off the loop (`docs/background-compaction.md`
+/// *The lifecycle*): drain the summarizer's private stream — `events`, sent by
+/// the `summarizer` thread the loop spawned — fold it into the summary
+/// (`compaction::SummaryStream`), and send the outcome back with how long it
+/// took since `started`. A summary the loop has stopped caring about (a
+/// `/clear` cancelled it, the history moved) is still answered; the loop
+/// drops what it no longer waits for. Never a stdin reader (invariant 1).
+pub(crate) fn spawn_background_compaction(
+    id: u64,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<alter_zero::stream::StreamEvent>,
+    summarizer: JoinHandle<()>,
+    started: std::time::Instant,
+    tx: tokio::sync::mpsc::UnboundedSender<CompactionDone>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut stream = alter_zero::compaction::SummaryStream::default();
+        let summary = loop {
+            match events.blocking_recv() {
+                Some(event) => {
+                    if let Some(end) = stream.push(event) {
+                        break end;
+                    }
+                }
+                // Every sender gone with the stream unended: the summarizer
+                // was cancelled, or died.
+                None => break Err(SUMMARY_STOPPED.to_string()),
+            }
+        };
+        // It has said all it will; this only waits out its thread's last
+        // instructions.
+        let _ = summarizer.join();
+        let (hooks, usage) = stream.into_parts();
+        let _ = tx.send(CompactionDone {
+            id,
+            summary,
+            secs: started.elapsed().as_secs(),
+            hooks,
+            usage,
+        });
+    })
 }
 
 /// Max entries the `@` picker's worker indexes — bounds each walk's

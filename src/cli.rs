@@ -86,6 +86,11 @@ pub struct SessionArgs {
     /// `-p` / `--print`: run headless with these options — no screen, the
     /// answer on stdout (`docs/headless.md`). `None` is the TUI.
     pub print: Option<PrintOptions>,
+    /// `--acp`: serve this session over stdio as an Agent Client Protocol
+    /// agent — JSON-RPC in, `session/update`s out (`docs/acp.md`). Refused
+    /// with `--print`: the protocol owns stdout, and `-p`'s answer is not
+    /// JSON-RPC.
+    pub acp: bool,
     /// `--system-prompt` / `--system-prompt-file`: the persona for this run,
     /// in place of the built-in one — the flag form of
     /// `ALTER_ZERO_SYSTEM_PROMPT`, outranking it (`docs/system-prompt.md`).
@@ -478,6 +483,19 @@ const MAIN_DOC: HelpDoc = HelpDoc {
                 },
             ],
         },
+        // `--acp` (docs/acp.md): not a print mode, but the same promise — a
+        // session with no screen. Its own section because the protocol, not a
+        // person, decides what stdout carries.
+        Section {
+            heading: "Agent Client Protocol:",
+            rows: &[Row {
+                literal: "    --acp",
+                placeholder: "",
+                description: "Serve this session over stdio as an ACP agent\n\
+                              (JSON-RPC in, session/updates out); stdout is\n\
+                              the protocol's. Not with -p",
+            }],
+        },
     ],
 };
 
@@ -736,6 +754,7 @@ where
     // The headless switch and its companions (docs/headless.md), each
     // allowed once.
     let mut print: Option<()> = None;
+    let mut acp: Option<()> = None;
     let mut output_format: Option<OutputFormat> = None;
     let mut max_turns: Option<NonZeroUsize> = None;
     let mut verbose: Option<()> = None;
@@ -815,6 +834,13 @@ where
                     return Err(format!("{flag} takes no value"));
                 }
                 set_once(&mut print, (), "--print")?;
+                continue;
+            }
+            "--acp" => {
+                if value.is_some() {
+                    return Err(format!("{flag} takes no value"));
+                }
+                set_once(&mut acp, (), "--acp")?;
                 continue;
             }
             "--verbose" => {
@@ -898,6 +924,37 @@ where
         append_system_prompt_file,
         "pass at most one of --append-system-prompt / --append-system-prompt-file",
     )?;
+    // `--acp` serves the session over stdio as an Agent Client Protocol agent
+    // (`docs/acp.md`). The protocol owns stdout — "the agent MUST NOT write
+    // anything to its stdout that is not a valid ACP message" — so the flags
+    // that also own stdout are refused rather than silently ordered one over
+    // the other.
+    let acp = acp.is_some();
+    if acp {
+        if print.is_some() {
+            return Err(
+                "--acp can't also be --print: the protocol owns stdout and -p's answer is not \
+                 JSON-RPC"
+                    .to_string(),
+            );
+        }
+        if output_format.is_some() {
+            return Err("--output-format needs --print (-p), not --acp".to_string());
+        }
+        if verbose.is_some() {
+            return Err("--verbose needs --print (-p), not --acp".to_string());
+        }
+        if max_turns.is_some() {
+            return Err("--max-turns needs --print (-p), not --acp".to_string());
+        }
+        if start == SessionStart::Resume(None) {
+            return Err(
+                "--acp can't open the session picker: name the session with --resume <ID>, \
+                 or use --continue"
+                    .to_string(),
+            );
+        }
+    }
     // The headless run's own flags mean nothing with a screen
     // (docs/headless.md): refused rather than silently ignored.
     let print = match print {
@@ -942,6 +999,7 @@ where
         cwd,
         permission_mode,
         print,
+        acp,
         system_prompt,
         append_system_prompt,
     }))
@@ -1739,6 +1797,50 @@ mod tests {
     }
 
     #[test]
+    fn acp_serves_a_session_over_stdio() {
+        let want = run(SessionArgs {
+            acp: true,
+            ..SessionArgs::default()
+        });
+        assert_eq!(parsed(&["--acp"]), want);
+        assert!(!SessionArgs::default().acp, "off unless asked");
+        // A switch, not a value-taker: a prompt may come first too.
+        assert_eq!(
+            parsed(&["x", "--acp"]),
+            Ok(Cli::Session(SessionArgs {
+                prompt: Some("x".to_string()),
+                acp: true,
+                ..SessionArgs::default()
+            }))
+        );
+    }
+
+    #[test]
+    fn acp_takes_no_value() {
+        let err = parsed(&["--acp=yes"]).expect_err("a value on --acp");
+        assert!(err.contains("--acp") && err.contains("no value"), "{err}");
+    }
+
+    #[test]
+    fn acp_refuses_print() {
+        // Two different ways to run a session with no screen, and the protocol
+        // decides the output: `-p`'s stdout is the answer, `--acp`'s is JSON-RPC
+        // and MUST NOT be anything else. Refused rather than silently ordering
+        // one over the other — the same rule `--output-format` follows.
+        let err = parsed(&["--acp", "-p", "x"]).expect_err("acp with print");
+        assert!(err.contains("--acp") && err.contains("--print"), "{err}");
+    }
+
+    #[test]
+    fn acp_refuses_the_headless_output_flags() {
+        let err = parsed(&["--acp", "--output-format", "json"]).expect_err("acp with a format");
+        assert!(
+            err.contains("--acp") && err.contains("--output-format"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn verbose_turns_on_the_step_log_of_a_print_run() {
         let verbose = printed(
             Some("x"),
@@ -2339,7 +2441,12 @@ Print mode:
                                  stream-json (one event per line) or
                                  claude-stream-json (a conversation on stdin)
       --max-turns <N>            Stop after N model replies
-      --verbose                  Log each step of the run to stderr";
+      --verbose                  Log each step of the run to stderr
+
+Agent Client Protocol:
+      --acp                      Serve this session over stdio as an ACP agent
+                                 (JSON-RPC in, session/updates out); stdout is
+                                 the protocol's. Not with -p";
 
     /// Strip every `ESC[…m` sequence.
     fn strip_ansi(text: &str) -> String {

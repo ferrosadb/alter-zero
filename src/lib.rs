@@ -159,6 +159,7 @@
 /// that bug.
 pub const APP_NAME: &str = "Alter Zero";
 
+pub mod acp;
 pub mod agents;
 pub mod app;
 pub mod ask;

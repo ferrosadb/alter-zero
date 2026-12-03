@@ -14,6 +14,18 @@ release heading when a version is cut.
 
 ### Added
 
+- **`alter-zero --acp` serves a session to an editor as an Agent Client
+  Protocol agent.** Zed's ACP (the LSP-shaped JSON-RPC one — not the archived
+  IBM/BeeAI "Agent Communication Protocol", which shares only the acronym) lets
+  a client launch the binary and drive a turn: prompts in on stdin, and the
+  answer, the reasoning, the tool calls and any notices out as streamed
+  `session/update`s on stdout, ending in a `stopReason`. `session/cancel`
+  answers `cancelled` and leaves the session usable, and the capabilities in
+  `initialize` are what this build actually does — `loadSession` is false, and
+  nothing is claimed that is not wired. The same `Session` the TUI and `-p`
+  run, with a different shell; see `docs/acp.md`. `scripts/acp-probe.py` drives
+  the real binary through the protocol and fails if stdout ever carries a line
+  that is not JSON.
 - **A shell call that a purpose-built tool covers earns a routing hint.**
   Measured over 7,468 recorded tool calls, 80% were `bash`, and a "where is
   this defined" question answered itself with `grep` while the forge MCP server

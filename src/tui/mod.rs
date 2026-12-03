@@ -82,6 +82,7 @@ use self::permission::PermissionStore;
 use self::recorder::SessionRecorder;
 use self::workers::{DeviceEvent, FileSearchResult, ModelFetch, ProbeFetch, TranscriptWorker};
 
+pub(crate) mod acp;
 pub(crate) mod actions;
 pub(crate) mod agent;
 pub(crate) mod ask;

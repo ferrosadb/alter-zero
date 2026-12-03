@@ -55,7 +55,30 @@ fn main() -> io::Result<()> {
     if startup.print.is_some() {
         std::process::exit(headless_main(startup));
     }
+    // `--acp`: the same session again, driven by an Agent Client Protocol
+    // client over stdio (docs/acp.md) — no screen, and stdout belongs to the
+    // protocol.
+    if startup.acp {
+        std::process::exit(acp_main(startup));
+    }
     tui_main(startup)
+}
+
+/// `--acp`'s own current-thread runtime, built here rather than by an
+/// attribute: the dispatch above is a plain `fn`, and the ACP loop wants the
+/// same single-threaded runtime the other two boundaries run on.
+fn acp_main(startup: Startup) -> i32 {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("could not start the runtime: {err}");
+            return 1;
+        }
+    };
+    runtime.block_on(tui::acp::run(startup))
 }
 
 #[tokio::main(flavor = "current_thread")]

@@ -242,13 +242,13 @@ pub(crate) fn write(emits: &[Emit]) {
 /// The two signals a headless run answers by shutting down rather than
 /// dying (`docs/headless.md` *Exit status*). Either may fail to install —
 /// the run then simply has the default action for it.
-struct Signals {
+pub(crate) struct Signals {
     interrupt: Option<tokio::signal::unix::Signal>,
     terminate: Option<tokio::signal::unix::Signal>,
 }
 
 impl Signals {
-    fn install() -> Self {
+    pub(crate) fn install() -> Self {
         use tokio::signal::unix::{SignalKind, signal};
         Self {
             interrupt: signal(SignalKind::interrupt()).ok(),
@@ -257,7 +257,7 @@ impl Signals {
     }
 
     /// The next signal's number — never, when neither could be installed.
-    async fn recv(&mut self) -> i32 {
+    pub(crate) async fn recv(&mut self) -> i32 {
         let Self {
             interrupt,
             terminate,
@@ -474,7 +474,7 @@ impl Session<'_> {
     /// Say what the startup review would have asked about and nobody could
     /// (`docs/headless.md` *Trust*): it stays off, exactly as after a
     /// declined review, and an interactive run in this directory asks.
-    fn report_held_for_review(&mut self) {
+    pub(crate) fn report_held_for_review(&mut self) {
         let mut hooks = 0;
         let mut servers = 0;
         for page in self.review_pages(true, true) {
@@ -512,7 +512,7 @@ impl Session<'_> {
     /// tools: a TUI turn simply runs without the ones still connecting, but
     /// a headless run is over in seconds. A signal meanwhile ends the wait
     /// and the run.
-    async fn settle_mcp(&mut self, signals: &mut Signals) -> Option<i32> {
+    pub(crate) async fn settle_mcp(&mut self, signals: &mut Signals) -> Option<i32> {
         let deadline = Instant::now() + config::mcp_startup_timeout() + MCP_SETTLE_GRACE;
         while self.mcp_connecting() {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -678,7 +678,7 @@ impl Session<'_> {
 
     /// Idle but for subagents still at work — the wait
     /// [`core::agent_wait`] bounds.
-    fn idle_on_working_agents(&self) -> bool {
+    pub(crate) fn idle_on_working_agents(&self) -> bool {
         self.inflight.is_none()
             && !self.app.turn_active()
             && self.app.queued.is_empty()
@@ -729,7 +729,7 @@ impl Session<'_> {
     /// `after_iteration`: the context gauge background compaction reads, its
     /// tick — a summary started between turns only when `compact` allows it
     /// — the rollout, the reaping, and none of the screen's.
-    fn after_headless_iteration(&mut self, compact: bool) {
+    pub(crate) fn after_headless_iteration(&mut self, compact: bool) {
         self.app
             .set_tool_definitions(self.models.backend().tool_definitions());
         self.app.sync_context_used();

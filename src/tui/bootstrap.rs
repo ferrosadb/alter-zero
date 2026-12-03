@@ -65,12 +65,17 @@ impl<'t> Session<'t> {
             prompt,
             permission_mode,
             print,
+            acp,
             system_prompt,
         } = startup;
         // A headless run (docs/headless.md): the same session, with nothing
         // shown and nobody to ask. Its prompt is the headless loop's to
         // submit; what it changes here is what a screen alone needs.
-        let headless = print.is_some();
+        //
+        // `--acp` is headless in exactly this sense (docs/acp.md): no screen,
+        // no key reader, and a client — not a person — to ask. It keeps its
+        // own boundary, but it wants the same session.
+        let headless = print.is_some() || acp;
         let headless_verbose = print.is_some_and(|options| options.verbose);
         let round_budget =
             print.map(|options| alter_zero::llm::agent::RoundBudget::new(options.max_turns));

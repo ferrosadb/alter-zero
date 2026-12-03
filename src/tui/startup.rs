@@ -37,6 +37,10 @@ pub(crate) struct Startup {
     /// `-p`: run headless, reporting this way (`docs/headless.md`) — the
     /// prompt above then already holds what stdin added. `None` is the TUI.
     pub(crate) print: Option<alter_zero::cli::PrintOptions>,
+    /// `--acp`: serve the session over stdio as an Agent Client Protocol
+    /// agent (`docs/acp.md`). Its own boundary, like `print`'s, and never
+    /// both — the parse refuses the pair.
+    pub(crate) acp: bool,
     /// The system prompt flags' texts, files already read
     /// (`docs/system-prompt.md`).
     pub(crate) system_prompt: SystemPromptFlags,
@@ -114,6 +118,7 @@ pub(crate) fn resolve_cli() -> Result<Startup, i32> {
             cwd,
             permission_mode,
             print,
+            acp,
             system_prompt,
             append_system_prompt,
         }) => {
@@ -151,6 +156,7 @@ pub(crate) fn resolve_cli() -> Result<Startup, i32> {
                 prompt: prepared.prompt,
                 permission_mode,
                 print,
+                acp,
                 system_prompt: prepared.system_prompt,
             })
         }
